@@ -71,13 +71,16 @@ It writes `.claude/factory.json`, proposes verification commands from your build
 | `/factory:run <description>`, asking for the quick lane | Start a small change with `--quick`: no spec or plan gates. The description needs an `## Acceptance criteria` list. See [Lanes and routing](#lanes-and-routing). |
 | `/factory:run` asking to follow up `<run-id>` | Start a follow-up of a merged run with `--follow-up <run-id>`: it reuses that run's approved spec while the change stays small. |
 | `/factory:approve <id> <code>` | Pass a human gate. Only you can type this. |
-| `/factory:epic <description>` | Split a big feature; `/factory:epic <epic-id>` dispatches ready items. |
+| `/factory:feedback <run> <plan\|code> <text>` | Push back on a plan or the code from any session; a hook records your words. Only you can type this. |
+| `/factory:epic <description>` | Split a big feature; `/factory:epic <epic-id>` dispatches ready items, or offers the autopilot. |
 | `/factory:status` | What is running and what waits on you. |
 | `/factory:dashboard` | The live board on http://127.0.0.1:8787 |
 
 To change a plan, reply with what you want instead of approving. After the build, reply with changes to the code the same way; for PR comments, `/factory:run <run-id>` and ask it to address them.
 
-From a terminal (`factory` is `<plugin folder>/bin/factory`): `factory new --title "..." --quick` or `--follow-up <run>` starts a run in those lanes, `factory doctor` checks the setup, `factory status` lists runs, `factory cancel <run> --reason "..."` stops one, `factory clean <run>` removes a finished run's worktree.
+From a terminal (`factory` is `<plugin folder>/bin/factory`): `factory new --title "..." --quick` or `--follow-up <run>` starts a run in those lanes, `factory doctor` checks the setup, `factory status` lists runs, `factory cancel <run> --reason "..."` stops one, `factory clean <run>` removes a finished run's worktree, `factory show <run> spec --html` writes the plan review page as one self-contained HTML file.
+
+**At every human gate** `factory next` returns `review_url`, a link to the board's plan review page (`#open=card:<repo>:<run>&doc=spec.md&mode=review`), and `spec_path`, the spec file itself; the run skill prints both above the approval command, and `factory dashboard --detach` when the board is not running.
 
 ### Parallel factories
 
@@ -133,12 +136,16 @@ The line across the top is the factory: one station per stage, each run a small 
 | **Runs** (`2`) | One row per run with a ribbon of the time spent in each stage, amber for time waiting on people, and a Spent column with agent tokens, agent time and elapsed time. Sort by attention, age, time in step, size or tokens spent. |
 | **Inbox** (`3`) | Only the decisions: questions with the recommended option, plan acceptance criteria, findings, and the command to copy. |
 
+**Plan review page.** At a plan gate, **Open plan** on the card, the Inbox or the notification opens a full-width page: goal, lane, ticket, the files expected to change, acceptance criteria, the plan reviewer's verdict and findings beside the spec, what changed since the previous version of the spec, the discovery questions and your answers, and the approval command. A **Request changes** box builds a `/factory:feedback <run> plan ...` line to copy. A spec's `## Diagrams` section may hold ```` ```mermaid ```` blocks: the page draws them with a vendored Mermaid loaded only on that page, with `securityLevel: "strict"`, and shows the source if drawing fails.
+
+**Epics on the board.** The `Epics` switcher in the header lists every epic with its progress, what needs you and its autopilot, pinned epics first; choosing one filters the floor (`#epic=<repo>:<epic>`). Grouped by epic, each lane collapses to a one-line summary (progress, active, needs you, a stage strip); a collapsed lane that needs you still shows its badge. The header shows the autopilot's last tick, cards show which model each agent is using (declared in its frontmatter, then the actual model from its transcript), predicted conflicts with other runs, and "queued for verify".
+
 Also: `/` or `⌘K` to find any run, ticket or action; `n` for the next thing that needs you; `a` for activity across all factories; `?` for shortcuts. A run's drawer has its gates, acceptance criteria with the reviewer's evidence, findings, activity and every document. Its Spend tab breaks agent time and tokens down by stage and agent, with cache reads and writes shown apart. Only the factory's subagents are counted: the session running `/factory:run` is not, and figures appear when an agent finishes. The tab title and icon change when something needs you, and desktop notifications are one click away. Links like `#view=inbox&open=card:0:<run-id>` reopen a view.
 
 - **Read-only on purpose.** There is no approve button: anything the page could click, a process on your machine could call.
 - **Derived from the same records as the gates**, so it cannot show an approval the state machine does not recognise.
 - **Live** over server-sent events. Activity lines hold a file name, a tool description or a program name, never full commands.
-- **Nothing is fetched from outside.** Preact and htm, and IBM Plex Sans, are vendored in `lib/web/vendor` with their licences. No npm or build step.
+- **Nothing is fetched from outside.** Preact and htm, Mermaid and IBM Plex Sans are vendored in `lib/web/vendor` with their licences. No npm or build step.
 
 To watch it move without spending tokens: `python3 tests/demo.py`, then open http://127.0.0.1:8790. `python3 tests/demo.py --record board.html` writes the same story as one self-contained page.
 
@@ -163,11 +170,24 @@ Every run is in one of two lanes, recorded in the run and shown on the board. Co
 
 An epic is a dependency graph of ordinary runs, each with its own spec, reviews, ticket and PR.
 
-1. `epic-planner` proposes items: contracts first, each safe to merge alone, with `depends_on` and `touches`. You approve the split.
-2. An item is **ready** when its dependencies are **merged** and no active item touches the same paths. At most `epic.max_active` (3) are open at once, counting PRs awaiting review.
+1. `epic-planner` proposes items: contracts first, each safe to merge alone, with `depends_on` and `touches`. A small item may be marked `"lane": "quick"`. You approve the split.
+2. An item is **ready** when its dependencies are **merged**. At most `epic.max_active` (3) are open at once, counting PRs awaiting review.
 3. Each item is specced **only when dispatched**, against the main branch as it is then.
-4. After merges, `/factory:epic <epic-id>` syncs and offers the next items.
+4. After merges, `/factory:epic <epic-id>` syncs and offers the next items, or the autopilot does it for you.
 5. The last item verifies the whole flow and removes scaffolding or flags.
+
+**Optimistic parallelism.** Items that change the same directory or file run at the same time: they work in separate worktrees and git merges non-overlapping changes. `touches` is a scope hint and a board label, not a lock. Only `epic.exclusive_paths` (globs such as `*package-lock.json`, `db/migrations/` or the version file) hold an item back, while another active item's `touches` or actual diff reaches the same exclusive path. `epic.hold_on_overlap: true` brings back the old rule, which held any two items whose `touches` overlap.
+
+**Conflicts are predicted, not prevented.** `git merge-tree` (git 2.38 or later) checks every pair of active branches on each autopilot tick, in `factory epic show` and in `factory conflicts`; the board marks both cards. Nothing is blocked.
+
+**Refresh.** When `origin/<base>` moves and a run's branch would conflict with it, or is more than `refresh.max_behind_commits` behind it, `factory next` returns `factory refresh <run>`. It merges the base into the branch (a merge commit: history is never rewritten) and the CLI decides what happens next:
+- a clean merge where the run's own change is unchanged (the same `git patch-id`): the review verdicts carry over to the new commit and only verify runs again;
+- a clean merge that changed the run's own diff: verify and the reviews run again;
+- conflicts: the builder resolves them and commits the merge, then verify and the reviews run again.
+
+An open PR waiting for its merge is refreshed only when it would conflict.
+
+**Autopilot.** `factory autopilot --detach` keeps epics moving while you are away: one process per repository, guarded by a lock. Every minute it picks up merges from the host, starts ready items of epics with the autopilot on (`factory epic autopilot <epic> on`; `/factory:epic` offers it after you approve the split), resumes runs that can continue but have no live session (no tool call for 3 minutes and no agent running), and predicts conflicts. It never approves, merges or answers a question, so after you approve or send `/factory:feedback` from any session it picks the run up within a minute. A run it resumed 3 times without progress goes to the `stalled` gate. `factory autopilot --status` and the board show its last tick; `--stop` stops it, `--once` runs one tick.
 
 ## Configuration: `.claude/factory.json`
 
@@ -175,8 +195,12 @@ See `examples/factory.java.json`. The file is validated on every use and `factor
 
 | Key | Meaning |
 |---|---|
-| `verify` | Commands that must exit 0. Put static analysis, ArchUnit, allocation tests or a JMH smoke check here. |
+| `verify` | Commands that must exit 0. Put static analysis, ArchUnit, allocation tests or a JMH smoke check here. A plain string always runs. `{"cmd": "...", "paths": ["services/pricing/**"]}` runs only when the diff touches one of its paths (globs, `*` crosses `/`), except that everything runs for an epic's last item, for a diff touching `routing.quick_lane.risk_paths`, and when no command would run. `{changed_files}` and `{changed_dirs}` in a command become the diff's files and directories, shell-quoted, for Nx, Turbo, Bazel or Gradle "affected" commands. The verify record and log say what ran and what was skipped. |
 | `verify_timeout_seconds` | Hard limit per command, child processes included (default 1800). |
+| `verify_concurrency` | How many runs may verify at once in one repository (`null`: one per 4 CPUs). Others wait, shown as "queued for verify". |
+| `epic.exclusive_paths`, `epic.hold_on_overlap` | See [Epics](#epics): globs no two active items may both change ([]), and the old overlap hold (false). |
+| `refresh.max_behind_commits` | How far a branch may fall behind `origin/<base>` before it is refreshed (50; `null`: only on conflicts). |
+| `autopilot` | `interval_seconds` between ticks (60), `stale_seconds` without a tool call before a session counts as gone (180), and `agent_timeout_seconds` an agent may run without one (1800). |
 | `require_plan_approval` | Leave on until you trust the plan reviewer. |
 | `max_plan_rounds`, `max_fix_rounds` | Rejections before the run asks you (3 each). |
 | `max_agent_attempts` | Starts of one agent without any submission before the run asks you (3). |
@@ -194,7 +218,7 @@ The main checkout's copy of this file wins over a worktree's, and no factory age
 
 ## Models
 
-Agents pin their model and effort, so a cheap orchestrator session does not make the planners and reviewers cheap: the analyst runs on Sonnet, everything else on Opus, all at high effort. Change the `model` and `effort` lines in `agents/*.md` to trade cost for quality; the builder and analyst are the cheapest to move to Sonnet.
+Agents pin their model and effort, so a cheap orchestrator session does not make the planners and reviewers cheap: the analyst runs on Sonnet, everything else on Opus, all at high effort. Change the `model` and `effort` lines in `agents/*.md` to trade cost for quality; the builder and analyst are the cheapest to move to Sonnet. The board shows the declared model when an agent starts and the model it actually ran on once its transcript has a reply (they differ when, for example, `CLAUDE_CODE_SUBAGENT_MODEL` is set), and the Spend tab breaks tokens down by model.
 
 ## Limits, read before trusting it
 
@@ -214,9 +238,9 @@ A throwaway repository with `"pr": {"provider": "none"}` and no tracker, one sma
 ```
 .claude-plugin/  plugin.json, marketplace.json
 agents/          analyst planner plan-reviewer builder code-reviewer security-reviewer jvm-reviewer epic-planner
-skills/          run approve epic status dashboard init
+skills/          run approve feedback epic status dashboard init
 hooks/           hooks.json
-lib/             factorylib.py (state machine) tracker.py (Jira) cli.py hooks.py board.py dashboard.py web/
+lib/             factorylib.py (state machine) autopilot.py tracker.py (Jira) cli.py hooks.py board.py dashboard.py web/
 bin/factory      CLI, on PATH inside Claude Code while the plugin is enabled
 tests/           end-to-end tests with simulated agents and a fake Jira, and demo.py
 CHANGELOG.md     what changed in each release

@@ -5,9 +5,14 @@ board cannot claim an approval that the gates do not recognise.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
+import difflib
+import html
 import json
+import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 import factorylib as fl
 
@@ -15,13 +20,13 @@ COLUMN = {
     "discovery": "discover", "awaiting_input": "discover",
     "spec": "plan", "plan_review": "plan",
     "awaiting_plan_approval": "approval", "plan_stuck": "approval",
-    "ticket": "build", "build": "build", "blocked": "build",
+    "ticket": "build", "build": "build", "blocked": "build", "refresh": "build",
     "verify": "review", "review": "review", "fix_stuck": "review", "disputed": "review",
     "pr": "pr", "awaiting_merge": "pr",
     "done": "done", "cancelled": "done",
 }
 MILESTONES = {"created", "submitted", "plan_review", "approved", "verify", "review", "pr", "feedback",
-              "merged", "ticket", "rerouted", "plan_required"}
+              "merged", "ticket", "rerouted", "plan_required", "refreshed"}
 ROLE = {"code": "Code", "security": "Security", "jvm": "JVM"}
 GATE_NAMES = {"awaiting_plan_approval": "the plan", "plan_stuck": "the plan, overriding the reviewer",
               "fix_stuck": "more fix rounds", "awaiting_merge": "the merge", "stalled": "another attempt",
@@ -72,7 +77,17 @@ def sentence(event: dict) -> tuple[str, str] | None:
     if kind == "created":
         return "info", "Run created"
     if kind == "launched":
-        return "info", "Session started"
+        if "could not launch" in detail:
+            return "bad", "The autopilot could not start a session: " + detail.split(": ", 1)[-1][:160]
+        return "info", "Session started by the autopilot" if detail == "autopilot" else "Session started"
+    if kind == "relaunched":
+        if "launch failed" in detail:
+            return "bad", "The autopilot could not resume the session: " + detail.split("launch failed: ", 1)[-1][:160]
+        return "info", "The autopilot resumed the session"
+    if kind == "refreshed":
+        base, _, rest = detail.partition("; ")
+        what = base.replace("merged ", "Merged ", 1).split("@")[0]
+        return ("bad" if rest.startswith("conflicts") else "info"), f"{what} into the branch: {rest}" if rest else what
     if kind == "submitted":
         return "info", SUBMITTED.get(detail, detail)
     if kind == "plan_review":
@@ -185,6 +200,18 @@ def timeline(run: fl.Run, events: list[dict], column: str, questions: bool) -> l
     return segs
 
 
+def models(run: fl.Run) -> dict:
+    """Role -> {declared, effort, actual} of the latest attempt of each agent role, from models.json."""
+    out: dict[str, dict] = {}
+    raw = fl.read_json(run.dir / "models.json", {})
+    if not isinstance(raw, dict):
+        return out
+    rows = [m for m in raw.values() if isinstance(m, dict) and isinstance(m.get("role"), str)]
+    for m in sorted(rows, key=lambda m: str(m.get("started") or "")):
+        out[m["role"]] = {k: m.get(k) if isinstance(m.get(k), str) else None for k in ("declared", "effort", "actual")}
+    return out
+
+
 def usage(run: fl.Run) -> list[dict]:
     """Token records written by the SubagentStop hook. A resumed agent reports cumulative totals,
     so the last record of an agent id replaces the earlier ones (keeping its first position)."""
@@ -198,7 +225,8 @@ def usage(run: fl.Run) -> list[dict]:
         try:
             r = json.loads(line)
             rec = {"ts": str(r["ts"]), "agent": str(r["agent"]), "agent_id": r.get("agent_id"),
-                   "partial": bool(r.get("partial")), **{k: int(r.get(k) or 0) for k in TOKENS}}
+                   "partial": bool(r.get("partial")), **{k: int(r.get(k) or 0) for k in TOKENS},
+                   "model": r["model"][:80] if isinstance(r.get("model"), str) and r["model"] else None}
             epoch(rec["ts"])
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             continue
@@ -295,9 +323,17 @@ def spend(run: fl.Run, events: list[dict], s: dict) -> dict:
         r = role(name, start)
         r["runs"] += 1
         r["seconds"] += end - start
+    by_model: dict[str, dict] = {}
     for rec in records:
         r = role(rec["agent"].split(":", 1)[-1], epoch(rec["ts"]))
         r["tokens"] = {k: (r["tokens"] or {}).get(k, 0) + rec[k] for k in TOKENS}
+        if rec["model"]:
+            r["model"] = rec["model"]
+            m = by_model.setdefault(rec["model"], {"model": rec["model"], **{k: 0 for k in TOKENS}})
+            for k in TOKENS:
+                m[k] += rec[k]
+    for r in roles.values():
+        r.setdefault("model", None)
     tokens = None
     if records:
         tokens = {k: sum(rec[k] for rec in records) for k in TOKENS}
@@ -307,7 +343,8 @@ def spend(run: fl.Run, events: list[dict], s: dict) -> dict:
             "ended": (s.get("pr") or {}).get("merged") or run.meta.get("cancelled"),
             "agent_seconds": union_seconds(intervals),
             "tokens": tokens,
-            "roles": [roles[n] for n in order]}
+            "roles": [roles[n] for n in order],
+            "by_model": sorted(by_model.values(), key=lambda m: -(m["input"] + m["output"]))}
 
 
 def gates(run: fl.Run, s: dict) -> list[dict]:
@@ -372,8 +409,12 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
             gate("ticket", "Ticket", "check", "pending")
 
     rec = s["verify"] if built else None
-    if s["verifying"]:
-        gate("verify", "Build checks", "check", "running", s["verifying"]["since"], s["verifying"]["cmd"])
+    if s["verifying"] and s["verifying"].get("queued"):
+        slots = s["verifying"].get("slots")
+        gate("verify", "Build checks", "check", "pending", s["verifying"].get("since"),
+             f"Queued for verify: all {slots} verify slots are busy" if slots else "Queued for verify")
+    elif s["verifying"]:
+        gate("verify", "Build checks", "check", "running", s["verifying"]["since"], s["verifying"].get("cmd", ""))
     elif rec:
         gate("verify", "Build checks", "check", "passed" if rec["passed"] else "failed", rec["ts"],
              ", ".join(f"{r['cmd']} exit {r['exit']}" for r in rec["results"]))
@@ -417,6 +458,8 @@ def describe(run: fl.Run) -> dict:
     s = run.summary()
     beat = fl.read_json(run.dir / "heartbeat.json") or {}
     verifying = fl.read_json(run.dir / "verifying.json")
+    if isinstance(verifying, dict) and isinstance(verifying.get("pid"), int) and not fl.pid_alive(verifying["pid"]):
+        verifying = None                # its process was killed before it could clear the marker
     s["verifying"] = verifying
     stage = s["stage"]
     events = run.events()
@@ -451,5 +494,136 @@ def describe(run: fl.Run) -> dict:
     s["timeline"] = timeline(run, events, column, bool(run.data("questions.json")))
     s["merged_at"] = (s["pr"] or {}).get("merged")
     s["spend"] = spend(run, events, s)
+    s["models"] = models(run)
+    s["autopilot"] = run.autopilot
+    s["refresh"] = refresh_state(run, s.get("head"))
+    links = run.review_links()
+    s["spec_path"], s["review_url"] = links["spec_path"], links["review_url"]
     s.pop("events", None)
     return s
+
+
+def refresh_state(run: fl.Run, head: str | None) -> dict | None:
+    """The last `factory refresh` of the run, with `resolved` once its conflicts were committed."""
+    rec = run.data("refresh.json")
+    if not isinstance(rec, dict) or rec.get("state") not in ("conflict", "clean", "carried"):
+        return None
+    out = {k: rec.get(k) for k in ("state", "files", "upstream", "ts")}
+    out["resolved"] = rec["state"] != "conflict" or bool(head and head != rec.get("old_head"))
+    return out
+
+
+# --------------------------------------------------------------------------- plan review page
+PLAN_GATES = ("awaiting_plan_approval", "plan_stuck")
+MERMAID = re.compile(r"^\s*(`{3,}|~{3,})\s*mermaid\b", re.M | re.I)
+
+
+def section(markdown: str | None, pattern: str) -> str | None:
+    """The body under the first heading matching `pattern` (case-insensitive), up to the next heading
+    of the same or a higher level."""
+    if not markdown:
+        return None
+    lines = markdown.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if m and re.search(pattern, m.group(2), re.I):
+            level = len(m.group(1))
+            end = next((j for j in range(i + 1, len(lines))
+                        if (h := re.match(r"^(#{1,6})\s", lines[j])) and len(h.group(1)) <= level), len(lines))
+            body = "\n".join(lines[i + 1:end]).strip()
+            return body or None
+    return None
+
+
+def spec_diff(old: str, new: str) -> list[dict]:
+    """A unified diff of two spec versions as {op, text} rows: hunk, context, add, del."""
+    rows = []
+    for line in list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=3))[2:]:
+        op = {"@": "hunk", "+": "add", "-": "del"}.get(line[:1], "context")
+        rows.append({"op": op, "text": line if op == "hunk" else line[1:]})
+    return rows
+
+
+def review(run: fl.Run) -> dict:
+    """Everything a human needs to decide on a plan, for the board's plan review page and for
+    `factory show <run> spec --html`. Read-only."""
+    n = run.next()
+    quick = run.lane == "quick"
+    spec, intake = run.text("spec.md"), run.text("intake.md") or ""
+    plan = run.data("plan.json", {}) or {}
+    spec_hash = run.spec_hash()
+    versions = sorted((int(m.group(1)) for p in run.art.glob("spec.v*.md")
+                       if (m := re.fullmatch(r"spec\.v(\d+)\.md", p.name))))
+    version = versions[-1] if versions and spec is not None and run.text(f"spec.v{versions[-1]}.md") == spec else None
+    previous = None
+    if version and version - 1 in versions:
+        previous = {"version": version - 1, "diff": spec_diff(run.text(f"spec.v{version - 1}.md") or "", spec)}
+    reviews = run.data("plan-reviews.json", []) or []
+    mine = [v for v in reviews if v.get("spec_hash") == spec_hash]
+    last = mine[-1] if mine else (reviews[-1] if reviews else None)
+    plan_review = None
+    if last:
+        plan_review = {**{k: last.get(k) for k in ("verdict", "summary", "findings", "ts")},
+                       "current": bool(mine), "rounds": len({v.get("spec_hash") for v in reviews})}
+    feedback = [{"target": f["target"], "text": f["text"], "ts": f.get("ts"),
+                 "open": f["key"] == spec_hash} for f in run.data("feedback.json", []) or [] if f.get("target") == "plan"]
+    ticket = run.data("ticket.json") or ({"key": run.meta["ticket"]} if run.meta.get("ticket") else None)
+    try:
+        questions = run.questions()
+    except fl.FactoryError:
+        questions = []
+    goal = section(spec, r"^goals?\b") if spec else None
+    if quick and not goal:
+        # The quick lane's intake is the spec: its description is everything before the criteria.
+        goal = re.split(r"^#{1,6}\s+acceptance criteria", intake, flags=re.M | re.I)[0].strip() or None
+    links = run.review_links()
+    return {
+        "run": run.id, "title": run.meta["title"], "lane": run.lane, "stage": n["stage"],
+        "needs_human": bool(n.get("needs_human")),
+        "ticket": {"key": ticket.get("key"), "url": ticket.get("url")} if ticket and ticket.get("key") else None,
+        "epic": run.meta.get("epic"), "item": run.meta.get("item"), "follow_up": run.follow_up,
+        "goal": goal, "touches": [] if quick else list(plan.get("touched_paths") or []),
+        "acceptance": run.acceptance(),
+        "spec": {"text": spec, "hash": spec_hash[:8] if spec_hash else None, "version": version,
+                 "path": links["spec_path"]},
+        "intake": intake, "previous": previous, "plan_review": plan_review,
+        "discovery": {"text": run.text("discovery.md"), "questions": questions, "answers": run.text("answers.md")},
+        "feedback": feedback,
+        "approval_command": n.get("approval_command") if n["stage"] in PLAN_GATES else None,
+        "gate": n["stage"] if n["stage"] in PLAN_GATES else None,
+        "feedback_command": f"/factory:feedback {run.id} plan ",
+        "has_diagrams": bool(MERMAID.search(spec or "")),
+        "review_url": links["review_url"],
+    }
+
+
+def _inline(text: str) -> str:
+    """Script text safe inside <script>: no closing tag or comment opener can end it early."""
+    return text.replace("</", "<\\/").replace("<!--", "<\\!--")
+
+
+def review_html(run: fl.Run) -> str:
+    """One self-contained HTML page of the plan review: the board's stylesheet and renderer inlined,
+    Mermaid too when the spec has diagrams, and no network access."""
+    web = Path(__file__).with_name("web")
+    data = review(run)
+    scripts = [(web / "vendor" / "preact-htm.js").read_text(encoding="utf-8")]
+    mermaid = web / "vendor" / "mermaid.min.js"
+    if data["has_diagrams"] and mermaid.exists():
+        scripts.append(mermaid.read_text(encoding="utf-8"))
+    payload = json.dumps(data, ensure_ascii=True).replace("<", "\\u003c")
+    scripts += [f"window.FACTORY_REVIEW = {payload};", (web / "review.js").read_text(encoding="utf-8")]
+    title = html.escape(f"Plan review: {data['title']}")
+    css = (web / "app.css").read_text(encoding="utf-8")
+    for w in (400, 500, 600):
+        font = web / "vendor" / f"plex-{w}.woff2"
+        if font.exists():
+            data_uri = "data:font/woff2;base64," + base64.b64encode(font.read_bytes()).decode()
+            css = css.replace(f"/fonts/plex-{w}.woff2", data_uri)
+    css = css.replace("</", "<\\/")
+    return "\n".join([
+        "<!doctype html>", '<html lang="en">', "<head>", '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<meta name="color-scheme" content="dark light">', f"<title>{title}</title>",
+        f"<style>{css}</style>", "</head>", "<body>", '<div id="app"></div>',
+        *[f"<script>{_inline(s)}</script>" for s in scripts], "</body>", "</html>", ""])

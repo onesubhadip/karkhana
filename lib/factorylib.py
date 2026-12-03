@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -34,12 +35,16 @@ SPEC_SECTIONS = {
 LANES = ("full", "quick")
 # Events that mean the run moved forward. Agent attempts are counted since the last one.
 PROGRESS = {"created", "submitted", "plan_review", "review", "verify", "approved", "feedback",
-            "pr", "ticket", "merged", "rerouted", "plan_required"}
+            "pr", "ticket", "merged", "rerouted", "plan_required", "refreshed"}
+DASHBOARD_PORT = 8787
 
 DEFAULT_CONFIG = {
     "base_branch": "main",
+    # Strings always run. {"cmd": ..., "paths": [globs]} runs only when the diff touches its paths;
+    # {changed_files} and {changed_dirs} in a command become the diff's files and directories.
     "verify": [],
     "verify_timeout_seconds": 1800,
+    "verify_concurrency": None,      # parallel verifies per repository; null: max(1, cpus // 4)
     "require_plan_approval": True,
     "max_plan_rounds": 3,
     "max_fix_rounds": 3,
@@ -66,7 +71,13 @@ DEFAULT_CONFIG = {
         },
         "command": {"create": [], "event": []},
     },
-    "epic": {"max_active": 3},
+    # exclusive_paths: globs no two active items may both change (lockfiles, migrations, the version
+    # file). hold_on_overlap: the old rule, holding items whose `touches` overlap at all.
+    "epic": {"max_active": 3, "exclusive_paths": [], "hold_on_overlap": False},
+    # A run whose branch conflicts with origin/<base>, or is more than max_behind_commits behind it
+    # (null: never for that reason alone), merges the base in with `factory refresh` before its PR.
+    "refresh": {"max_behind_commits": 50},
+    "autopilot": {"interval_seconds": 60, "stale_seconds": 180, "agent_timeout_seconds": 1800},
     # Smart routing. Matching rules: risk_paths and path_globs use path_matches(); dependency_files
     # match a file's basename with fnmatch, or its full path with path_matches().
     "routing": {
@@ -215,9 +226,10 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def git(args, cwd=None, check=True, raw=False) -> str:
+def git(args, cwd=None, check=True, raw=False, ok_codes=(0,), returncode=False):
     """Stdout of git, stripped. With `raw` it is exactly what git wrote, decoded as UTF-8 but with
-    no universal-newline translation (a lone CR stays a CR) and no strip."""
+    no universal-newline translation (a lone CR stays a CR) and no strip. With `returncode`, the
+    exit code instead (an exit outside `ok_codes` still raises when `check`)."""
     # Optional locks off: the dashboard polls `git status` while agents are committing.
     text = {} if raw else {"text": True, "encoding": "utf-8", "errors": "replace"}
     p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, **text,
@@ -225,8 +237,10 @@ def git(args, cwd=None, check=True, raw=False) -> str:
     out, err = p.stdout, p.stderr
     if raw:
         out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
-    if check and p.returncode != 0:
+    if check and p.returncode not in ok_codes:
         raise FactoryError(f"git {' '.join(args)} failed: {err.strip()}")
+    if returncode:
+        return p.returncode
     return out if raw else out.strip()
 
 
@@ -309,8 +323,11 @@ def check_config(cfg: dict) -> list[str]:
             bad.append(msg)
 
     want(isinstance(cfg.get("base_branch"), str) and cfg["base_branch"], "base_branch must be a branch name")
-    want(isinstance(cfg.get("verify"), list) and all(isinstance(c, str) and c.strip() for c in cfg["verify"]),
-         "verify must be a list of shell commands")
+    want(isinstance(cfg.get("verify"), list) and all(verify_entry_ok(c) for c in cfg["verify"]),
+         'verify must be a list of shell commands, or {"cmd": "...", "paths": ["glob", ...]} objects')
+    vc = cfg.get("verify_concurrency")
+    want(vc is None or (isinstance(vc, int) and not isinstance(vc, bool) and vc > 0),
+         "verify_concurrency must be a positive whole number, or null for one per 4 CPUs")
     for k in ("verify_timeout_seconds", "max_plan_rounds", "max_fix_rounds", "max_agent_attempts"):
         want(isinstance(cfg.get(k), int) and cfg[k] > 0, f"{k} must be a positive whole number")
     want(isinstance(cfg.get("require_plan_approval"), bool), "require_plan_approval must be true or false")
@@ -329,10 +346,38 @@ def check_config(cfg: dict) -> list[str]:
         want(str(j.get("api_version")) in ("2", "3"), "tracker.jira.api_version must be 3 (Cloud) or 2 (Data Center)")
     if tr.get("provider") == "command":
         want(bool(tr.get("command", {}).get("create")), "tracker.provider is command, so tracker.command.create must be set")
-    want(isinstance(cfg.get("epic", {}).get("max_active"), int) and cfg["epic"]["max_active"] > 0,
+    ep = cfg.get("epic", {})
+    want(isinstance(ep.get("max_active"), int) and ep["max_active"] > 0,
          "epic.max_active must be a positive whole number")
+    ex = ep.get("exclusive_paths")
+    want(isinstance(ex, list) and all(isinstance(g, str) and g.strip("/") for g in ex),
+         "epic.exclusive_paths must be a list of path globs")
+    want(isinstance(ep.get("hold_on_overlap"), bool), "epic.hold_on_overlap must be true or false")
+    behind = (cfg.get("refresh") or {}).get("max_behind_commits")
+    want(behind is None or (isinstance(behind, int) and not isinstance(behind, bool) and behind >= 0),
+         "refresh.max_behind_commits must be a whole number, or null to refresh only on conflicts")
+    ap = cfg.get("autopilot") or {}
+    for k in ("interval_seconds", "stale_seconds", "agent_timeout_seconds"):
+        want(isinstance(ap.get(k), int) and not isinstance(ap.get(k), bool) and ap[k] > 0,
+             f"autopilot.{k} must be a positive whole number")
     check_routing(cfg.get("routing"), want)
     return bad
+
+
+def verify_entry_ok(entry) -> bool:
+    if isinstance(entry, str):
+        return bool(entry.strip())
+    if not isinstance(entry, dict) or set(entry) - {"cmd", "paths"}:
+        return False
+    paths = entry.get("paths", [])
+    return (isinstance(entry.get("cmd"), str) and bool(entry["cmd"].strip()) and isinstance(paths, list)
+            and all(isinstance(g, str) and g for g in paths))
+
+
+def verify_entries(cfg: dict) -> list[dict]:
+    """The verify commands as {"cmd", "paths"}; a plain string has no paths and always runs."""
+    return [{"cmd": e, "paths": []} if isinstance(e, str) else {"cmd": e["cmd"], "paths": list(e.get("paths") or [])}
+            for e in cfg["verify"]]
 
 
 def check_routing(routing, want):
@@ -736,7 +781,7 @@ class Run:
         # its parent's spec. Cheap checks first, so a plain full run never runs git here.
         follow_up = (not quick and bool(self.follow_up) and not self.meta.get("plan_required")
                      and self.inherits_spec())
-        if not (quick or follow_up) or not self.wt.exists() or self.head() == self.meta["base_sha"]:
+        if not (quick or follow_up) or not self.wt.exists() or self.merging() or self.head() == self.diff_base():
             return []
         if follow_up:
             # The quick lane's size limits only: security and jvm reviews come from ordinary triage.
@@ -799,15 +844,138 @@ class Run:
         out = git(["status", "--porcelain", "--untracked-files=all"], self.wt)
         return [l for l in out.splitlines() if l and f"{WORK_DIR}/" not in l]
 
+    def merging(self) -> bool:
+        """True while a merge started by `factory refresh` waits for its conflicts to be resolved."""
+        if (self.data("refresh.json") or {}).get("state") != "conflict":
+            return False                  # cheap: only a conflicted refresh leaves a merge open
+        return bool(git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], self.wt, check=False))
+
+    def upstream(self) -> str | None:
+        """origin/<base> as last fetched, or None without a remote-tracking branch. Never fetches."""
+        return git(["rev-parse", "-q", "--verify", f"refs/remotes/origin/{self.meta['base']}^{{commit}}"],
+                   self.store.main, check=False) or None
+
+    def refresh_needed(self, cfg: dict, conflicts_only=False) -> dict | None:
+        """Why the branch must merge origin/<base> before it goes on, or None. Decided from local refs:
+        `factory sync`, the autopilot and `factory refresh` fetch."""
+        upstream = self.upstream()
+        if not upstream or upstream == self.meta["base_sha"]:
+            return None
+        head = self.head()
+        if git(["merge-base", "--is-ancestor", upstream, head], self.wt, check=False, ok_codes=(0, 1),
+               returncode=True) == 0:
+            return None
+        files = merge_tree(head, upstream, self.wt) or []
+        behind = int(git(["rev-list", "--count", f"{head}..{upstream}"], self.wt, check=False) or 0)
+        limit = cfg["refresh"]["max_behind_commits"]
+        base = f"origin/{self.meta['base']}"
+        if files:
+            return {"reason": f"conflicts with {base} in: " + ", ".join(files[:8]), "conflicts": files,
+                    "behind": behind, "upstream": upstream}
+        if not conflicts_only and limit is not None and behind > limit:
+            return {"reason": f"{behind} commits behind {base}, over the limit of {limit}", "conflicts": [],
+                    "behind": behind, "upstream": upstream}
+        return None
+
+    def patch_id(self, base: str, head: str) -> str:
+        """`git patch-id --stable` of the change base..head: equal ids mean the same change, whatever
+        line numbers it landed on. Empty for an empty change."""
+        diff = git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", base, head],
+                   self.wt, raw=True)
+        if not diff.strip():
+            return ""
+        p = subprocess.run(["git", "patch-id", "--stable"], cwd=self.wt, input=diff.encode("utf-8"),
+                           capture_output=True)
+        return (p.stdout.decode("utf-8", "replace").split() or [""])[0]
+
+    def refresh(self) -> dict:
+        """Merge origin/<base> into the branch: a merge commit, never a rebase, so reviews of the old
+        commits stay true and an open PR takes it without a force push. Decided by the CLI alone:
+        - clean merge, own change unchanged (same patch id): review verdicts carry over to the new
+          head and only verify runs again;
+        - clean merge, own change different: verify and the reviews run on the new head;
+        - conflicts: the merge is left open for the builder, and the reviews run again after it."""
+        cfg = self.store.config()
+        n = self.next()
+        if n["stage"] != "refresh":
+            raise FactoryError(f"run {self.id} does not need a refresh (stage: {n['stage']})")
+        if self.dirty():
+            raise FactoryError("commit or discard changes before refreshing")
+        base = self.meta["base"]
+        if git(["remote"], self.store.main, check=False):
+            git(["fetch", "--quiet", "origin", base], self.store.main, check=False)
+        upstream = self.upstream()
+        if not upstream:
+            raise FactoryError(f"origin/{base} is not known; run `git fetch origin {base}`")
+        old_head, old_base = self.head(), self.diff_base()
+        before = self.patch_id(old_base, old_head)
+        p = subprocess.run(["git", "merge", "--no-ff", "--no-edit", "-m",
+                            f"Merge origin/{base} into {self.meta['branch']} (factory refresh)", upstream],
+                           cwd=self.wt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env={**os.environ, "GIT_MERGE_AUTOEDIT": "no"})
+        rec = {"upstream": upstream, "old_head": old_head, "old_base": old_base, "ts": now(), "at": time.time()}
+        if p.returncode != 0:
+            files = [f for f in git(["diff", "--name-only", "--diff-filter=U"], self.wt, check=False).splitlines() if f]
+            if not files:
+                git(["merge", "--abort"], self.wt, check=False)
+                raise FactoryError(f"git merge failed: {(p.stderr or p.stdout).strip()[:500]}")
+            rec.update(state="conflict", files=files)
+        else:
+            head = self.head()
+            after = self.patch_id(upstream, head)
+            rec.update(head=head, files=[], state="carried" if before and before == after else "clean")
+        with self.locked():
+            self.meta = read_json(self.dir / "run.json")
+            history = self.meta.get("refreshes", [])
+            history.append({k: rec[k] for k in ("upstream", "old_base", "state", "ts")})
+            self.meta.update(base_sha=upstream, refreshes=history[-20:])
+            write_json(self.dir / "run.json", self.meta)
+            write_json(self.art / "refresh.json", rec)
+            if rec["state"] == "carried":
+                self._carry_reviews(old_head, rec["head"])
+        detail = {"conflict": f"conflicts in {len(rec['files'])} file(s): " + ", ".join(rec["files"][:6]),
+                  "carried": "clean, own change unchanged: reviews carried over, verify runs again",
+                  "clean": "clean, own change differs: verify and reviews run again"}[rec["state"]]
+        self.event("refreshed", f"merged origin/{base}@{upstream[:8]}; {detail}")
+        return rec
+
+    def _carry_reviews(self, old: str, new: str):
+        """Copy the verdicts of `old` to `new` (the same change, merged onto a newer base), and any
+        human override of a dispute with them. Caller holds the run lock."""
+        for r, v in self.reviews_at(old).items():
+            write_json(self.art / "reviews" / f"{new[:12]}-{r}.json", {**v, "sha": new, "carried_from": old})
+        approvals = self.data("approvals.json", [])
+        carried = [{**a, "key": new, "carried_from": old} for a in approvals
+                   if a["stage"] == "disputed" and a["key"] == old]
+        if carried:
+            write_json(self.art / "approvals.json", approvals + carried)
+
+    def diff_base(self) -> str:
+        """The commit this run's own change is measured from: base_sha, which `factory refresh` moves
+        to the base it merged in. The merge base with HEAD, so a refresh whose merge is still in
+        conflict (or was aborted) measures from the old base rather than showing the base's changes."""
+        base = self.meta["base_sha"]
+        head = self.head()
+        cached = getattr(self, "_diff_base", None)
+        if cached and cached[0] == (head, base):
+            return cached[1]
+        found = git(["merge-base", head, base], self.wt, check=False) or base
+        self._diff_base = ((head, base), found)
+        return found
+
+    def span(self) -> str:
+        return f"{self.diff_base()}..HEAD"
+
     def changed_files(self) -> list[str]:
-        out = git(["diff", "--name-only", f"{self.meta['base_sha']}..HEAD"], self.wt)
+        out = git(["diff", "--name-only", self.span()], self.wt)
         return [l for l in out.splitlines() if l]
 
     def diffstat(self) -> dict:
-        out = git(["diff", "--shortstat", f"{self.meta['base_sha']}..HEAD"], self.wt, check=False)
+        span = self.span()
+        out = git(["diff", "--shortstat", span], self.wt, check=False)
         num = lambda word: int((re.search(rf"(\d+) {word}", out) or [0, 0])[1])
         return {"files": num("file"), "added": num("insertion"), "removed": num("deletion"),
-                "commits": int(git(["rev-list", "--count", f"{self.meta['base_sha']}..HEAD"], self.wt, check=False) or 0)}
+                "commits": int(git(["rev-list", "--count", "--no-merges", span], self.wt, check=False) or 0)}
 
     # spec ------------------------------------------------------------------
     def spec_hash(self):
@@ -885,7 +1053,9 @@ class Run:
         elif kind == "build-report":
             if self.dirty():
                 raise FactoryError("commit your work before submitting the build report")
-            if self.head() == self.meta["base_sha"]:
+            if self.merging():
+                raise FactoryError("finish the merge first: resolve the conflicts, `git add` them and commit")
+            if self.head() == self.diff_base():
                 raise FactoryError("there are no commits on this run yet")
             if not any(re.search(r"^tests?\b|testing|verification", h) for h in headings(body)):
                 raise FactoryError("the build report needs a '## Tests run' section listing what you ran")
@@ -984,7 +1154,8 @@ class Run:
                 reasons.append(f"JVM config file changed: {f}")
             if any(fnmatch.fnmatch(f, g) for g in cfg["path_globs"]):
                 reasons.append(f"hot path changed: {f}")
-        diff = git(["diff", "-U0", f"{self.meta['base_sha']}..HEAD", "--",
+        span = self.span()
+        diff = git(["diff", "-U0", span, "--",
                     "*.java", "*.kt", "*.scala", "*.gradle", "*.kts", "pom.xml", "*.vmoptions"], self.wt)
         added = "\n".join(l[1:] for l in diff.splitlines()
                           if l.startswith("+") and not l.startswith("+++")
@@ -997,7 +1168,7 @@ class Run:
         drift = [] if self.lane == "quick" else [f for f in files if not any(path_matches(f, p) for p in planned)]
         # Security: decided from the diff alone. Renames count as delete plus add, so a file moved
         # out of a security path still matches its old path; only added lines are scanned.
-        sec_cfg, span = self.store.config()["routing"]["security_review"], f"{self.meta['base_sha']}..HEAD"
+        sec_cfg = self.store.config()["routing"]["security_review"]
         security = []
         # --text and --no-textconv: a binary or -diff attribute (even one the change adds in
         # .gitattributes) or a textconv driver cannot hide content. raw: a lone CR is not a line break.
@@ -1025,7 +1196,7 @@ class Run:
         """
         cfg = self.store.config()["routing"]["quick_lane"]
         limit = cfg["max_changed_lines"]
-        out = git(["diff", "--numstat", "-z", "--no-renames", f"{self.meta['base_sha']}..HEAD"], self.wt)
+        out = git(["diff", "--numstat", "-z", "--no-renames", self.span()], self.wt)
         rows = parse_numstat(out)
         changed = sum((added or 0) + (removed or 0) for added, removed, _ in rows)
         reasons = []
@@ -1045,26 +1216,92 @@ class Run:
     def verification(self, head: str):
         return read_json(self.art / "verify" / f"{head[:12]}.json")
 
+    def verify_selection(self, cfg: dict) -> dict:
+        """Which verify commands run on this diff, decided by the CLI. A command with `paths` runs only
+        when a changed file matches one; plain strings always run. Everything runs for an epic's last
+        item, for a diff touching a routing.quick_lane.risk_paths entry, and when nothing would."""
+        entries, files = verify_entries(cfg), self.changed_files()
+        everything = []
+        risky = [f for f in files if any(path_matches(f, p) for p in cfg["routing"]["quick_lane"]["risk_paths"])]
+        if risky:
+            everything.append("risk path changed: " + ", ".join(risky[:4]))
+        if any(e["paths"] for e in entries) and self.last_epic_item():
+            everything.append(f"last item of epic {self.meta['epic']}")
+        chosen, skipped = [], []
+        for e in entries:
+            hit = not e["paths"] or any(path_matches(f, g) for f in files for g in e["paths"])
+            (chosen if hit or everything else skipped).append(e)
+        if not chosen:
+            everything.append("no command's paths match the diff")
+            chosen, skipped = entries, []
+        return {"run": chosen, "skipped": skipped, "files": files,
+                "mode": "all" if not skipped else "diff", "reasons": everything}
+
+    def last_epic_item(self) -> bool:
+        """True for an epic item when every other item of its epic is merged or cancelled."""
+        if not (self.meta.get("epic") and self.meta.get("item")):
+            return False
+        try:
+            items = Epic(self.store, self.meta["epic"]).items()
+        except FactoryError:
+            return False
+        return all(i["state"] in ("merged", "cancelled") for i in items if i["key"] != self.meta["item"])
+
+    @contextlib.contextmanager
+    def verify_slot(self, cfg: dict, head: str):
+        """One of `verify_concurrency` slots, so parallel runs do not all build at once. While every
+        slot is taken the run shows as queued for verify."""
+        slots = cfg["verify_concurrency"] or max(1, (os.cpu_count() or 4) // 4)
+        marker, since = self.dir / "verifying.json", now()
+        while True:
+            for i in range(slots):
+                stack = contextlib.ExitStack()
+                try:
+                    # Held for as long as verify runs; broken only when its process is gone.
+                    stack.enter_context(self.store.lock(f"verify-slot-{i}", timeout=0, stale=float("inf")))
+                except FactoryError:
+                    continue
+                with stack:
+                    yield i
+                return
+            write_json(marker, {"queued": True, "since": since, "sha": head, "slots": slots, "pid": os.getpid()})
+            time.sleep(1.0)
+
     def verify(self) -> dict:
         self._refuse_if_rerouted()
         cfg = self.store.config()
-        cmds, limit = cfg["verify"], cfg["verify_timeout_seconds"]
-        if not cmds:
+        limit = cfg["verify_timeout_seconds"]
+        if not cfg["verify"]:
             raise FactoryError(f"no verify commands configured in {CONFIG_PATH}")
         if self.dirty():
             raise FactoryError("commit or discard changes before verifying")
         head = self.head()
+        chosen = self.verify_selection(cfg)
+        files = chosen["files"]
+        dirs = sorted({f.rsplit("/", 1)[0] if "/" in f else "." for f in files})
+        values = {"{changed_files}": " ".join(shlex.quote(f) for f in files) or "''",
+                  "{changed_dirs}": " ".join(shlex.quote(d) for d in dirs) or "''"}
         results, log = [], []
-        marker, since = self.dir / "verifying.json", now()
+        if chosen["skipped"]:
+            log.append("skipped, the diff does not touch their paths: "
+                       + "; ".join(f"{e['cmd']} ({', '.join(e['paths'])})" for e in chosen["skipped"]) + "\n")
+        if chosen["reasons"]:
+            log.append("every command runs: " + "; ".join(chosen["reasons"]) + "\n")
+        marker = self.dir / "verifying.json"
         try:
-            for cmd in cmds:
-                write_json(marker, {"cmd": cmd, "since": since, "sha": head})      # shown live on the board
-                started = time.time()
-                code, output = run_shell(cmd, self.wt, limit)
-                results.append({"cmd": cmd, "exit": code, "seconds": round(time.time() - started, 1)})
-                log.append(f"$ {cmd}\n{output[-12000:]}\n[exit {code}]\n")
-                if code != 0:
-                    break
+            with self.verify_slot(cfg, head):
+                since = now()
+                for e in chosen["run"]:
+                    cmd = e["cmd"]
+                    for k, v in values.items():
+                        cmd = cmd.replace(k, v)
+                    write_json(marker, {"cmd": e["cmd"], "since": since, "sha": head, "pid": os.getpid()})
+                    started = time.time()
+                    code, output = run_shell(cmd, self.wt, limit)
+                    results.append({"cmd": e["cmd"], "exit": code, "seconds": round(time.time() - started, 1)})
+                    log.append(f"$ {cmd}\n{output[-12000:]}\n[exit {code}]\n")
+                    if code != 0:
+                        break
         finally:
             with contextlib.suppress(FileNotFoundError):
                 marker.unlink()
@@ -1072,7 +1309,9 @@ class Run:
         if self.dirty():
             passed = False
             log.append("verify commands left tracked or unignored files modified:\n" + "\n".join(self.dirty()))
-        rec = {"sha": head, "passed": passed, "results": results, "ts": now(), "at": time.time()}
+        rec = {"sha": head, "passed": passed, "results": results, "ts": now(), "at": time.time(),
+               "selection": {"mode": chosen["mode"], "reasons": chosen["reasons"],
+                             "skipped": [e["cmd"] for e in chosen["skipped"]]}}
         with self.locked():
             write_json(self.art / "verify" / f"{head[:12]}.json", rec)
             write_text(self.art / "verify" / f"{head[:12]}.log", "\n".join(log))
@@ -1087,7 +1326,7 @@ class Run:
                 bad.add(v["sha"])
         for p in (self.art / "reviews").glob("*.json"):
             v = read_json(p)
-            if v["verdict"] == "changes_requested":
+            if v["verdict"] == "changes_requested" and not v.get("carried_from"):
                 bad.add(v["sha"])
         return bad
 
@@ -1133,13 +1372,56 @@ class Run:
                 n += 1
         return n, since
 
+    def relaunches(self) -> tuple[int, str]:
+        """How often the autopilot resumed this run's session since the run last made progress."""
+        n, since = 0, self.meta["created"]
+        for e in reversed(self.events()):
+            if e["kind"] in PROGRESS:
+                since = e["ts"]
+                break
+            if e["kind"] == "relaunched":
+                n += 1
+        return n, since
+
+    @property
+    def autopilot(self) -> bool:
+        """True when the run's epic has the autopilot on: it is started and resumed without a human."""
+        epic = self.meta.get("epic")
+        if not epic:
+            return False
+        return bool((read_json(self.store.root / "epics" / epic / "epic.json") or {}).get("autopilot"))
+
+    def review_links(self) -> dict:
+        """Where a human reads what they are asked to approve: the board's plan review page and the
+        spec file itself (the intake in the quick lane, which has no spec)."""
+        out = board_link(self.store, self.id)
+        spec = self.art / ("intake.md" if self.lane == "quick" else "spec.md")
+        out["spec_path"] = str(spec) if spec.exists() else None
+        return out
+
     # the state machine -------------------------------------------------------
     def next(self) -> dict:
         cfg = self.store.config()
+        s = self._next(cfg)
+        if not s.get("needs_human") and s["action"] != "stop":
+            # A session the autopilot keeps resuming that never moves the run on goes to the human.
+            n, since = self.relaunches()
+            if n >= cfg["max_agent_attempts"]:
+                key = sha(f"stalled\0session\0{since}")
+                s = {**{k: s[k] for k in ("run", "worktree", "base_sha")}, "stage": "stalled", "action": "human",
+                     "needs_human": True, "gate_key": key, "approval_command": f"/factory:approve {self.id} {key[:8]}",
+                     "why": f"the autopilot resumed this run {n} times without it making progress; read the "
+                            "session's last output, then approve to let it try again, or cancel",
+                     "stalled_stage": s["stage"], "agent": "session"}
+        if s.get("needs_human"):
+            s.update(self.review_links())
+        return s
 
+    def _next(self, cfg: dict) -> dict:
         def step(stage, action, **kw):
+            base = self.diff_base() if self.wt.exists() else self.meta["base_sha"]
             return {"run": self.id, "stage": stage, "action": action, "worktree": str(self.wt),
-                    "base_sha": self.meta["base_sha"], **kw}
+                    "base_sha": base, **kw}
 
         def gate(stage, key, why, **kw):
             return step(stage, "human", needs_human=True, why=why, gate_key=key,
@@ -1225,7 +1507,11 @@ class Run:
         if cfg["tracker"]["provider"] != "none" and self.data("ticket.json") is None:
             return step("ticket", "command", command=f"factory ticket {self.id}")
 
-        # 4. build
+        # 4. build. A refresh that stopped on conflicts leaves its merge open for the builder.
+        if self.merging():
+            conflict = self.data("refresh.json") or {}
+            return agent("build", "factory:builder", reason=f"resolve the merge conflicts from refreshing onto "
+                         f"origin/{self.meta['base']}", conflicted_files=conflict.get("files", []))
         dirty = self.dirty()
         head = self.head()
         build = self.data("build.json") or {}
@@ -1238,6 +1524,12 @@ class Run:
         notes = self.open_feedback("code", head)
         if notes:
             return agent("build", "factory:builder", reason="address human feedback", human_feedback=notes)
+        # The base moved under the branch: merge it in before checks, review or the PR. An open PR
+        # waiting for its merge is refreshed only when it would conflict.
+        behind = self.refresh_needed(cfg, conflicts_only=bool(pr and pr["sha"] == head))
+        if behind:
+            return step("refresh", "command", command=f"factory refresh {self.id}", why=behind["reason"],
+                        conflicts=behind["conflicts"], behind=behind["behind"])
         if pr and pr["sha"] == head:
             if self._has_merge_host(cfg["pr"]):
                 why = ("PR is open; review and merge it on the PR host yourself, then approve or run "
@@ -1367,12 +1659,16 @@ class Run:
         rec = self.verification(head)
         for r in rec["results"]:
             lines.append(f"- Verify: `{r['cmd']}` exit {r['exit']} ({r['seconds']}s)")
+        for cmd in (rec.get("selection") or {}).get("skipped", []):
+            lines.append(f"- Verify: `{cmd}` skipped, the diff does not touch its paths")
         dispute = self.approvals("disputed", head)
         for name, v in self.reviews_at(head).items():
             overridden = v["verdict"] != "approve" and dispute
             minor = [f for f in v["findings"] if f["severity"] in ("minor", "nit") or overridden]
             verdict = f"{v['verdict']}, overridden by a human" if overridden else v["verdict"]
-            lines.append(f"- {name} review: **{verdict}**. {v['summary']}")
+            carried = (f" (carried over from `{v['carried_from'][:12]}`: merging the base left this change "
+                       "unchanged)") if v.get("carried_from") else ""
+            lines.append(f"- {name} review: **{verdict}**{carried}. {v['summary']}")
             lines += [f"  - {f['severity']}: {f['title']} ({f.get('file', '')})" for f in minor]
         if "security" not in triage["required"] and "security" not in self.reviews_at(head):
             lines.append("- security review: skipped, no security signals in the diff (no security paths changed, "
@@ -1511,13 +1807,13 @@ class Run:
         n = self.next()
         head = self.head() if self.wt.exists() else None
         triage = stat = quick = None
-        if head and head != self.meta["base_sha"]:
+        if head and head != self.diff_base():
             triage, stat, quick = self.triage(), self.diffstat(), self.quick_lane()
         plan_reviews = self.data("plan-reviews.json", [])
         events = self.events(limit=40)
         return {
             **{k: self.meta.get(k) for k in ("id", "title", "branch", "worktree", "epic", "item", "created")},
-            "lane": self.lane, "follow_up": self.follow_up,
+            "lane": self.lane, "follow_up": self.follow_up, "head": head,
             "next": n, "stage": n["stage"], "needs_human": bool(n.get("needs_human")),
             "plan_review": plan_reviews[-1] if plan_reviews else None,
             "verify": self.verification(head) if head else None,
@@ -1589,6 +1885,39 @@ def added_lines(diff: str) -> str:
     return "\n".join(out)
 
 
+def merge_tree(a: str, b: str, cwd) -> list[str] | None:
+    """Files that would conflict if commits a and b were merged, without touching any checkout
+    (`git merge-tree --write-tree`, git 2.38 or later). [] merges cleanly; None when git cannot say."""
+    p = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", a, b], cwd=cwd,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    if p.returncode == 0:
+        return []
+    if p.returncode != 1:
+        return None
+    lines = [l for l in p.stdout.splitlines()[1:] if l.strip()]
+    return list(dict.fromkeys(lines))
+
+
+def git_supports_merge_tree() -> bool:
+    m = re.search(r"(\d+)\.(\d+)", git(["--version"], check=False))
+    return bool(m) and (int(m[1]), int(m[2])) >= (2, 38)
+
+
+def exclusive_hits(touches: list[str], exclusive: list[str]) -> set[str]:
+    """The exclusive globs an item's `touches` reach: a touched path inside one (or matching it), or
+    one inside a touched directory. A `touches` of services/ reaches services/db/migrations/ but not
+    a lockfile glob such as *package-lock.json."""
+    out: set[str] = set()
+    for g in exclusive:
+        lit = re.split(r"[*?\[]", g)[0].rstrip("/")
+        for t in touches:
+            t = t.rstrip("/")
+            if path_matches(t, g) or (lit and path_matches(lit, t)):
+                out.add(g)
+    return out
+
+
 def paths_overlap(a: list[str], b: list[str]) -> bool:
     def prefix(p):
         return re.split(r"[*?\[]", p)[0].rstrip("/")
@@ -1649,6 +1978,15 @@ class Epic:
             for field in ("title", "description", "touches", "acceptance_criteria"):
                 if not i.get(field):
                     raise FactoryError(f"item {i['key']} is missing {field}")
+            if not isinstance(i["touches"], list) or not all(isinstance(t, str) and t for t in i["touches"]):
+                raise FactoryError(f"item {i['key']}: touches must be a list of paths")
+            if i.get("lane", "full") not in LANES:
+                raise FactoryError(f"item {i['key']}: lane must be full or quick")
+            if i.get("lane") == "quick":
+                crit = i["acceptance_criteria"]
+                if not isinstance(crit, list) or not all(isinstance(c, str) and c.strip() for c in crit) or len(crit) > 15:
+                    raise FactoryError(f"item {i['key']} is in the quick lane, so it needs 1 to 15 concrete "
+                                       "acceptance criteria")
             unknown = [d for d in i.setdefault("depends_on", []) if d not in keys]
             if unknown:
                 raise FactoryError(f"item {i['key']} depends on unknown items {unknown}")
@@ -1686,28 +2024,55 @@ class Epic:
     def approved(self) -> bool:
         return bool(self.meta["approved"]) and self.meta["approved"]["hash"] == self.plan_hash()
 
+    def set_autopilot(self, on: bool):
+        """Let `factory autopilot` start this epic's ready items and resume its runs. It never
+        approves, merges or answers anything."""
+        with self.store.lock(self.id):
+            self.reload()
+            self.meta["autopilot"] = bool(on)
+            self.save()
+
     def items(self) -> list[dict]:
-        out, state = [], {}
+        cfg = self.store.config()["epic"]
+        out, state, runs = [], {}, {}
         plan = (self.meta["plan"] or {}).get("items", [])
         for i in plan:
             run_id = self.meta["runs"].get(i["key"])
-            st, stage, needs = "pending", None, False
+            st, stage, needs, last = "pending", None, False, None
             if run_id:
-                n = self.store.run(run_id).next()
+                run = runs[i["key"]] = self.store.run(run_id)
+                n = run.next()
                 stage, needs = n["stage"], bool(n.get("needs_human"))
                 st = {"done": "merged", "cancelled": "cancelled", "awaiting_merge": "pr_open"}.get(stage, "active")
+                last = (run.events(limit=1) or [{}])[-1].get("ts")
             state[i["key"]] = st
-            out.append({**i, "run": run_id, "state": st, "stage": stage, "needs_human": needs})
+            out.append({**i, "run": run_id, "state": st, "stage": stage, "needs_human": needs,
+                        "lane": i.get("lane", "full"), "last_activity": last})
         busy = [i for i in out if i["state"] in ("active", "pr_open")]
+        exclusive = cfg["exclusive_paths"]
+        hits = {}
+        if not cfg["hold_on_overlap"] and exclusive and busy:
+            for i in out:
+                hits[i["key"]] = exclusive_hits(i["touches"], exclusive)
+            for b in busy:
+                run = runs[b["key"]]
+                with contextlib.suppress(FactoryError):
+                    if run.wt.exists():
+                        hits[b["key"]] |= {g for f in run.changed_files() for g in exclusive if path_matches(f, g)}
         for i in out:
             if i["state"] != "pending":
                 continue
             waiting = [d for d in i["depends_on"] if state[d] != "merged"]
-            clash = [b["key"] for b in busy if paths_overlap(i["touches"], b["touches"])]
+            if cfg["hold_on_overlap"]:
+                clash, on = [b["key"] for b in busy if paths_overlap(i["touches"], b["touches"])], []
+            else:
+                pairs = [(b["key"], hits[i["key"]] & hits[b["key"]]) for b in busy] if hits else []
+                clash = [k for k, shared in pairs if shared]
+                on = sorted({g for _, shared in pairs for g in shared})
             if waiting:
                 i.update(state="waiting", blocked_by=waiting)
             elif clash:
-                i.update(state="held", blocked_by=clash)
+                i.update(state="held", blocked_by=clash, **({"held_on": on} if on else {}))
             else:
                 i["state"] = "ready"
         return out
@@ -1737,7 +2102,8 @@ class Epic:
                     "Items already merged: " + (", ".join(x["key"] for x in items if x["state"] == "merged") or "none"),
                     "Stay inside this item. Other items are delivered by other runs.",
                 ])
-                run = self.store.create_run(i["title"], intake, epic=self.id, item=i["key"], fetch=fetch)
+                run = self.store.create_run(i["title"], intake, epic=self.id, item=i["key"], fetch=fetch,
+                                            lane=i.get("lane", "full"))
                 with self.store.lock(self.id):
                     self.reload()
                     self.meta["runs"][i["key"]] = run.id
@@ -1750,8 +2116,62 @@ class Epic:
         h = self.plan_hash()
         return {"id": self.id, "title": self.meta["title"], "items": items, "merged": merged,
                 "total": len(items), "approved": self.approved(), "ticket": self.meta.get("ticket"),
+                "autopilot": bool(self.meta.get("autopilot")),
+                "max_active": self.store.config()["epic"]["max_active"],
+                "active": sum(1 for i in items if i["state"] in ("active", "pr_open")),
+                "needs_you": sum(1 for i in items if i["needs_human"]),
                 "approval_command": f"/factory:approve {self.id} {h[:8]}" if h and not self.approved() else None,
                 "contracts": (self.meta["plan"] or {}).get("contracts", "")}
+
+
+def predict_conflicts(store: Store, write=True) -> dict:
+    """Pairs of active runs whose branches would conflict if both merged, by `git merge-tree` on the
+    branch heads (no checkout is touched). Read-only towards the runs: nothing is held or blocked.
+    Written to conflicts.json for the board, with the heads it was computed for."""
+    heads = {}
+    for r in store.runs():
+        pr = r.data("pr.json") or {}
+        if r.meta.get("cancelled") or pr.get("merged"):
+            continue
+        head = git(["rev-parse", "-q", "--verify", f"refs/heads/{r.meta['branch']}"], store.main, check=False)
+        if head and head != r.meta["base_sha"]:
+            heads[r.id] = head
+    pairs, ids = [], sorted(heads)
+    supported = git_supports_merge_tree()
+    for i, a in enumerate(ids if supported else []):
+        for b in ids[i + 1:]:
+            files = merge_tree(heads[a], heads[b], store.main)
+            if files:
+                pairs.append({"a": a, "b": b, "files": files[:20], "heads": {a: heads[a], b: heads[b]}})
+    rec = {"ts": now(), "supported": supported, "pairs": pairs}
+    if write:
+        write_json(store.root / "conflicts.json", rec)
+    return rec
+
+
+def conflicts_for(rec: dict | None, run_id: str, head: str | None) -> list[dict]:
+    """A run's predicted conflicts from a conflicts.json record, only while its head is the one checked."""
+    out = []
+    for p in (rec or {}).get("pairs", []):
+        if run_id in (p.get("a"), p.get("b")) and head and p.get("heads", {}).get(run_id) == head:
+            out.append({"with": p["b"] if p["a"] == run_id else p["a"], "files": p.get("files", [])})
+    return out
+
+
+def board_link(store: Store, run_id: str) -> dict:
+    """The board's plan review page for a run. Uses the dashboard serving this repository when one is
+    running (it records its port and repository order in dashboard.json), else the default port."""
+    rec = read_json(store.root / "dashboard.json") or {}
+    pid, port = rec.get("pid"), rec.get("port")
+    running = isinstance(pid, int) and isinstance(port, int) and pid_alive(pid)
+    repos = rec.get("repos") if running and isinstance(rec.get("repos"), list) else []
+    ri = repos.index(str(store.main)) if str(store.main) in repos else 0
+    url = (f"http://127.0.0.1:{port if running else DASHBOARD_PORT}/"
+           f"#open=card:{ri}:{run_id}&doc=spec.md&mode=review")
+    out = {"review_url": url, "board_running": running}
+    if not running:
+        out["board_command"] = "factory dashboard --detach"
+    return out
 
 
 def approve_any(store: Store, target: str, key: str, via: str) -> str:

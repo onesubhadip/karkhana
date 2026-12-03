@@ -294,7 +294,7 @@ def record(story, out):
         css = css.replace(f"/fonts/plex-{w}.woff2", f"data:font/woff2;base64,{font}")
     data = json.dumps({"frames": frames, "artifacts": artifacts}).replace("</", "<\\/")
     scripts = [(web / "vendor" / "preact-htm.js").read_text(), f"window.FACTORY_REPLAY={data};",
-               (web / "app.js").read_text()]
+               (web / "review.js").read_text(), (web / "app.js").read_text()]
     page = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1"><title>Factory board</title>'
             f'<style>{css}</style></head><body><div id="app"></div>'

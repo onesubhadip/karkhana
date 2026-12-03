@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 import board  # noqa: E402
 import factorylib as fl  # noqa: E402
+from test_web import Web  # noqa: E402,F401  (the board's static checks run with the rest)
 
 CLI = [sys.executable, str(ROOT / "bin" / "factory")]
 HOOK = [sys.executable, str(ROOT / "lib" / "hooks.py")]
@@ -304,6 +305,7 @@ class Epics(Base):
         self.assertIn("cycle", self.f("epic", "plan", e, stdin=json.dumps(bad), ok=False).stderr)
 
     def test_dependencies_overlap_and_wip(self):
+        self.configure(epic={"max_active": 3, "exclusive_paths": [], "hold_on_overlap": True})
         e = self.epic([self.item("api", touches=["api/"]), self.item("impl", ["api"]),
                        self.item("docs"), self.item("api2", touches=["api/v2/"]),
                        self.item("x"), self.item("y")])
@@ -1208,6 +1210,25 @@ class Dashboard(Base):
                         urllib.request.Request(f"{url}/api/artifact?run={run}&name=../run.json")):
                 with self.assertRaises(urllib.error.HTTPError):
                     opener.open(req)
+
+    def test_review_api_assets_and_board_link(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        with self.served() as (url, opener):
+            data = json.load(opener.open(f"{url}/api/review?repo=0&run={run}"))
+            self.assertEqual((run, "x"), (data["run"], data["goal"]))
+            port = int(url.rsplit(":", 1)[1])
+            self.plan_review(run)
+            gate = self.nxt(run)
+            self.assertEqual(f"{url}/#open=card:0:{run}&doc=spec.md&mode=review", gate["review_url"])
+            self.assertTrue(gate["board_running"])
+            self.assertEqual(port, fl.read_json(fl.Store(str(self.repo)).root / "dashboard.json")["port"])
+            for path in ("/review.js", "/vendor/mermaid.min.js"):
+                self.assertEqual(200, opener.open(url + path).status, path)
+            for bad in (f"{url}/api/review?repo=5&run={run}", f"{url}/api/review?repo=0&run=../x"):
+                with self.assertRaises(urllib.error.HTTPError):
+                    opener.open(bad)
 
 
 class BaseName(Base):
@@ -2836,8 +2857,8 @@ class EndToEnd(Base):
 
 class Release(unittest.TestCase):
     def test_version_and_changelog(self):
-        self.assertEqual("2.2.0", json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"])
-        self.assertRegex((ROOT / "CHANGELOG.md").read_text(), r"(?m)^##\s+\[?2\.2\.0\b")
+        self.assertEqual("2.3.0", json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"])
+        self.assertRegex((ROOT / "CHANGELOG.md").read_text(), r"(?m)^##\s+\[?2\.3\.0\b")
         readme = (ROOT / "README.md").read_text()
         for word in ("--quick", "--follow-up", "routing.quick_lane", "plan gates"):
             self.assertIn(word, readme)
@@ -2846,6 +2867,528 @@ class Release(unittest.TestCase):
         skill = (ROOT / "skills" / "run" / "SKILL.md").read_text()
         for word in ("--quick", "--follow-up", "plan gates"):
             self.assertIn(word, skill)
+
+
+# --------------------------------------------------------------------------- throughput (2.3.0)
+def with_model(mid, model, inp=10, out=20):
+    """An assistant transcript line that names its model."""
+    return json.dumps({"type": "assistant", "message": {
+        "id": mid, "model": model, "role": "assistant", "content": [{"type": "text", "text": "ok"}],
+        "usage": {"input_tokens": inp, "output_tokens": out}}})
+
+
+class Throughput(Base):
+    """Shared steps: a run with a finished build, checks and reviews."""
+
+    def built(self, run, wt, path="src/b.txt", body="b\n", criteria=1):
+        self.commit(wt, path, body)
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_all(run, {"code": verdict_for("code", OK, criteria)})
+        self.assertEqual("pr", self.nxt(run)["stage"])
+
+    def store(self):
+        return fl.Store(str(self.repo))
+
+
+class ReviewLinks(Throughput):
+    def test_human_gates_link_to_the_plan_and_the_board(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_plan_approval", gate["stage"])
+        self.assertEqual(f"http://127.0.0.1:8787/#open=card:0:{run}&doc=spec.md&mode=review", gate["review_url"])
+        self.assertTrue(gate["spec_path"].endswith("/spec.md") and Path(gate["spec_path"]).is_file(), gate)
+        self.assertEqual((False, "factory dashboard --detach"), (gate["board_running"], gate["board_command"]))
+        # A running board for two repositories, this one second: its port and index are used.
+        fl.write_json(self.store().root / "dashboard.json",
+                      {"pid": os.getpid(), "port": 9911, "repos": ["/elsewhere", str(self.repo)]})
+        gate = self.nxt(run)
+        self.assertEqual(f"http://127.0.0.1:9911/#open=card:1:{run}&doc=spec.md&mode=review", gate["review_url"])
+        self.assertTrue(gate["board_running"])
+        self.assertNotIn("board_command", gate)
+        # Agent steps carry no links.
+        self.human(gate["approval_command"])
+        self.assertNotIn("review_url", self.nxt(run))
+
+    def test_quick_lane_gate_links_the_intake(self):
+        d = json.loads(self.f("new", "--title", "q", "--quick", stdin=QUICK_INTAKE).stdout)
+        run, wt = d["run"], Path(d["worktree"])
+        self.built(run, wt, criteria=len(QUICK_CRITERIA))
+        self.f("pr", run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_merge", gate["stage"])
+        self.assertTrue(gate["spec_path"].endswith("/intake.md"), gate)
+
+
+class Feedback(Throughput):
+    def test_feedback_typed_in_any_session_is_recorded_by_the_hook(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        out = json.loads(self.human(f"/factory:feedback {run} plan use the existing cache\nand keep it small"))
+        self.assertIn("feedback on the plan recorded", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn(f"/factory:run {run}", out["hookSpecificOutput"]["additionalContext"])
+        n = self.nxt(run)
+        self.assertEqual(("spec", "factory:planner"), (n["stage"], n["agent"]))
+        self.assertEqual(["use the existing cache\nand keep it small"], n["human_feedback"])
+        # Code feedback before any build, and unknown runs, are refused with a reason.
+        self.assertIn("no build yet", json.loads(self.human(f"/factory:feedback {run} code fix it"))["reason"])
+        self.assertIn("unknown run", json.loads(self.human("/factory:feedback nope plan x"))["reason"])
+        self.assertEqual("", self.human(f"/factory:feedback {run} plan"))      # no text: not a feedback command
+
+    def test_feedback_skill_exists_and_is_human_only(self):
+        text = (ROOT / "skills" / "feedback" / "SKILL.md").read_text()
+        self.assertIn("disable-model-invocation: true", text)
+        self.assertIn("autopilot", text)
+
+
+class ModelTags(Throughput):
+    def hook(self, wt, kind, agent, agent_id, **extra):
+        ev = {"cwd": str(wt), "hook_event_name": kind, "agent_type": agent, "agent_id": agent_id, **extra}
+        return sh([*HOOK, "track"], wt, json.dumps(ev))
+
+    def test_declared_then_actual_model(self):
+        run, wt = self.new()
+        r = self.store().run(run)
+        self.hook(wt, "SubagentStart", "factory:builder", "b1")
+        self.assertEqual({"declared": "opus", "effort": "high", "actual": None}, board.describe(r)["models"]["builder"])
+        session = Path(self.tmp.name) / "t" / "session.jsonl"
+        sub = session.with_suffix("") / "subagents" / "agent-b1.jsonl"
+        sub.parent.mkdir(parents=True)
+        session.write_text("")
+        sub.write_text(json.dumps({"type": "assistant", "message": {"model": "<synthetic>"}}) + "\n")
+        self.hook(wt, "PostToolUse", "factory:builder", "b1", tool_name="Read", transcript_path=str(session))
+        self.assertIsNone(board.describe(r)["models"]["builder"]["actual"])
+        with sub.open("a") as f:
+            f.write(with_model("m1", "claude-opus-5-5") + "\n")
+        self.hook(wt, "PostToolUse", "factory:builder", "b1", tool_name="Read", transcript_path=str(session))
+        self.assertEqual("claude-opus-5-5", board.describe(r)["models"]["builder"]["actual"])
+        with sub.open("a") as f:
+            f.write(with_model("m2", "claude-sonnet-5-5", 1, 2) + "\n")
+        self.hook(wt, "SubagentStop", "factory:builder", "b1", transcript_path=str(session))
+        rec = json.loads((r.dir / "usage.jsonl").read_text())
+        self.assertEqual("claude-sonnet-5-5", rec["model"])
+        sp = board.describe(r)["spend"]
+        self.assertEqual("claude-sonnet-5-5", sp["roles"][0]["model"])
+        self.assertEqual([{"model": "claude-sonnet-5-5", "input": 11, "output": 22, "cache_read": 0, "cache_write": 0}],
+                         sp["by_model"])
+
+    def test_declared_model_reads_frontmatter_only(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import hooks
+        self.assertEqual({"declared": "opus", "effort": "high"}, hooks.declared_model("planner"))
+        self.assertEqual({"declared": None, "effort": None}, hooks.declared_model("../etc/passwd"))
+        self.assertEqual({"declared": None, "effort": None}, hooks.declared_model("no-such-agent"))
+
+
+class PlanReviewPage(Throughput):
+    def test_review_data_and_spec_diff(self):
+        run, wt = self.new()
+        self.discover(run, ["which desk?"])
+        self.f("submit", run, "answers", stdin="rates desk")
+        self.spec(run, wt)
+        self.plan_review(run, BAD)
+        v2 = SPEC.replace("## Design\nx\n", "## Design\nx\n## Diagrams\n```mermaid\nflowchart LR\n  A --> B\n```\n")
+        self.spec(run, wt, text=v2)
+        data = board.review(self.store().run(run))
+        self.assertEqual(("x", 2, False), (data["goal"], data["spec"]["version"], data["plan_review"]["current"]))
+        self.assertEqual(1, data["previous"]["version"])
+        self.assertIn({"op": "add", "text": "```mermaid"}, data["previous"]["diff"])
+        self.assertTrue(data["has_diagrams"])
+        self.assertEqual("which desk?", data["discovery"]["questions"][0]["question"])
+        self.assertIsNone(data["approval_command"])
+        self.plan_review(run)
+        data = board.review(self.store().run(run))
+        self.assertEqual(("approve", True, 2), (data["plan_review"]["verdict"], data["plan_review"]["current"],
+                                                data["plan_review"]["rounds"]))
+        self.assertEqual(self.nxt(run)["approval_command"], data["approval_command"])
+        self.assertEqual(f"/factory:feedback {run} plan ", data["feedback_command"])
+        self.assertEqual(["src/"], data["touches"])
+
+    def test_html_export_is_self_contained_and_escaped(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt, text=SPEC.replace("## Goal\nx", "## Goal\nx </script><script>alert(1)</script> <!--"))
+        out = Path(self.tmp.name) / "review.html"
+        path = self.f("show", run, "spec", "--html", "--out", str(out)).stdout.strip()
+        self.assertEqual(out.resolve(), Path(path).resolve())
+        page = out.read_text()
+        self.assertIn("window.FACTORY_REVIEW", page)
+        self.assertNotIn("<script>alert(1)", page)
+        self.assertNotIn("http://127.0.0.1", page.split("window.FACTORY_REVIEW")[0])
+        for part in re.findall(r"<script>(.*?)</script>", page, re.S):
+            self.assertNotIn("<!--", part)
+        self.assertNotEqual(0, self.f("show", run, "plan", "--html", ok=False).returncode)
+
+
+class SelectiveVerify(Throughput):
+    def setUp(self):
+        super().setUp()
+        self.log = Path(self.tmp.name) / "verify.log"
+        self.configure(verify=[{"cmd": f"echo src >> {self.log}", "paths": ["src/"]},
+                               {"cmd": f"echo docs >> {self.log}", "paths": ["docs/"]},
+                               f"echo all {{changed_files}} / {{changed_dirs}} >> {self.log}"])
+
+    def test_commands_follow_the_diff(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/b c.txt", "x\n")
+        self.report(run, wt)
+        rec = json.loads(self.f("verify", run).stdout)
+        self.assertEqual([f"echo src >> {self.log}", f"echo all {{changed_files}} / {{changed_dirs}} >> {self.log}"],
+                         [r["cmd"] for r in rec["results"]])
+        self.assertEqual(("diff", [f"echo docs >> {self.log}"]), (rec["selection"]["mode"], rec["selection"]["skipped"]))
+        self.assertEqual(["src", "all src/b c.txt / src"], self.log.read_text().splitlines())
+        self.assertIn("skipped, the diff does not touch their paths", self.f("show", run, "verify-log").stdout)
+        self.review_all(run)
+        self.assertIn(f"`echo docs >> {self.log}` skipped", self.store().run(run).pr_body())
+
+    def test_risk_paths_and_unmatched_diffs_run_everything(self):
+        run, wt = self.to_build()
+        self.commit(wt, "migrations/1.sql", "x\n")
+        self.report(run, wt)
+        sel = self.store().run(run).verify_selection(self.store().config())
+        self.assertEqual(("all", 3), (sel["mode"], len(sel["run"])))
+        self.assertIn("risk path changed: migrations/1.sql", sel["reasons"][0])
+        self.configure(verify=[{"cmd": "true", "paths": ["docs/"]}])
+        run2, wt2 = self.to_build("other")
+        self.commit(wt2, "src/c.txt", "x\n")
+        sel = self.store().run(run2).verify_selection(self.store().config())
+        self.assertEqual((["true"], ["no command's paths match the diff"]), ([e["cmd"] for e in sel["run"]], sel["reasons"]))
+
+    def test_last_epic_item_runs_everything(self):
+        e = json.loads(self.f("epic", "new", "--title", "big", stdin="epic").stdout)["epic"]
+        item = {"key": "only", "title": "only", "description": "d", "depends_on": [], "touches": ["src/"],
+                "acceptance_criteria": ["ok"]}
+        self.f("epic", "plan", e, stdin=json.dumps({"items": [item]}))
+        self.human(json.loads(self.f("epic", "show", e).stdout)["approval_command"])
+        self.f("epic", "dispatch", e)
+        run = json.loads(self.f("epic", "show", e).stdout)["items"][0]["run"]
+        r = self.store().run(run)
+        self.commit(r.wt, "src/z.txt", "z\n")
+        sel = r.verify_selection(self.store().config())
+        self.assertEqual("all", sel["mode"])
+        self.assertIn(f"last item of epic {e}", sel["reasons"])
+
+    def test_config_shapes(self):
+        for bad in ([{"cmd": ""}], [{"cmd": "x", "bogus": 1}], [{"cmd": "x", "paths": "src/"}], [3]):
+            self.configure(verify=bad)
+            self.assertIn("verify must be", self.f("doctor", "--offline", ok=False).stdout)
+        self.configure(verify=["true"], verify_concurrency=0)
+        self.assertIn("verify_concurrency", self.f("doctor", "--offline", ok=False).stdout)
+
+
+class VerifySlots(Throughput):
+    def test_verify_waits_for_a_free_slot_and_shows_queued(self):
+        self.configure(verify_concurrency=1)
+        run, wt = self.to_build()
+        self.commit(wt, "src/b.txt", "b\n")
+        self.report(run, wt)
+        store = self.store()
+        marker = store.run(run).dir / "verifying.json"
+        with store.lock("verify-slot-0", timeout=1, stale=float("inf")):
+            p = subprocess.Popen([*CLI, "verify", run], cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for _ in range(100):
+                if (fl.read_json(marker) or {}).get("queued"):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(fl.read_json(marker)["queued"])
+            card = board.describe(store.run(run))
+            gate = next(g for g in card["gates"] if g["key"] == "verify")
+            self.assertEqual("pending", gate["state"])
+            self.assertIn("Queued for verify", gate["note"])
+            self.assertIsNone(p.poll())
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(0, p.returncode, err)
+        self.assertTrue(json.loads(out)["passed"])
+        self.assertFalse(marker.exists())
+
+
+class ExclusivePaths(Throughput):
+    def item(self, key, touches, **kw):
+        return {"key": key, "title": key, "description": "d", "depends_on": [], "touches": touches,
+                "acceptance_criteria": ["ok"], **kw}
+
+    def plan(self, items):
+        e = json.loads(self.f("epic", "new", "--title", "big", stdin="epic").stdout)["epic"]
+        self.f("epic", "plan", e, stdin=json.dumps({"contracts": "c", "items": items}))
+        self.human(json.loads(self.f("epic", "show", e).stdout)["approval_command"])
+        return e
+
+    def test_overlap_runs_in_parallel_and_exclusive_paths_hold(self):
+        self.configure(epic={"max_active": 10, "exclusive_paths": ["*package-lock.json", "db/migrations/"],
+                             "hold_on_overlap": False})
+        e = self.plan([self.item("a", ["shared/", "a/"]), self.item("b", ["shared/x.py", "b/"]),
+                       self.item("c", ["web/package-lock.json"]), self.item("d", ["web/package-lock.json", "d/"]),
+                       self.item("m", ["db/"]), self.item("n", ["db/migrations/002.sql"])])
+        self.f("epic", "dispatch", e)
+        items = {i["key"]: i for i in json.loads(self.f("epic", "show", e).stdout)["items"]}
+        self.assertEqual(["active", "active", "active", "held", "active", "held"],
+                         [items[k]["state"] for k in "abcdmn"])
+        self.assertEqual((["c"], ["*package-lock.json"]), (items["d"]["blocked_by"], items["d"]["held_on"]))
+        self.assertEqual(["db/migrations/"], items["n"]["held_on"])
+
+    def test_actual_diff_of_an_active_item_counts(self):
+        self.configure(epic={"max_active": 10, "exclusive_paths": ["VERSION"], "hold_on_overlap": False})
+        e = self.plan([self.item("a", ["a/"]), self.item("b", ["VERSION", "b/"], depends_on=[])])
+        self.f("epic", "dispatch", e, "--limit", "1")
+        items = {i["key"]: i for i in json.loads(self.f("epic", "show", e).stdout)["items"]}
+        self.assertEqual("ready", items["b"]["state"])
+        self.commit(self.store().run(items["a"]["run"]).wt, "VERSION", "2\n")
+        items = {i["key"]: i for i in json.loads(self.f("epic", "show", e).stdout)["items"]}
+        self.assertEqual(("held", ["VERSION"]), (items["b"]["state"], items["b"]["held_on"]))
+
+    def test_quick_lane_items(self):
+        e = self.plan([self.item("q", ["src/"], lane="quick")])
+        self.f("epic", "dispatch", e)
+        run = json.loads(self.f("epic", "show", e).stdout)["items"][0]["run"]
+        self.assertEqual("quick", self.store().run(run).lane)
+        self.assertEqual(["ok"], self.store().run(run).acceptance())
+        bad = json.loads(self.f("epic", "new", "--title", "bad", stdin="epic").stdout)["epic"]
+        p = self.f("epic", "plan", bad, stdin=json.dumps({"items": [self.item("x", ["src/"], lane="fast")]}), ok=False)
+        self.assertIn("lane must be full or quick", p.stderr)
+
+    def test_config_is_checked(self):
+        self.configure(epic={"max_active": 3, "exclusive_paths": "VERSION", "hold_on_overlap": False})
+        self.assertIn("epic.exclusive_paths", self.f("doctor", "--offline", ok=False).stdout)
+        self.configure(epic={"max_active": 3, "exclusive_paths": [], "hold_on_overlap": "yes"})
+        self.assertIn("epic.hold_on_overlap", self.f("doctor", "--offline", ok=False).stdout)
+
+
+class Remote(Throughput):
+    """A bare origin, so runs start from origin/main and the base can move under them."""
+
+    def setUp(self):
+        super().setUp()
+        self.origin = Path(self.tmp.name).resolve() / "origin.git"
+        sh(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], self.repo)
+        sh(["git", "remote", "add", "origin", str(self.origin)], self.repo)
+        (self.repo / "src" / "m.txt").write_text("".join(f"{i}\n" for i in range(1, 11)))
+        sh(["git", "add", "-A"], self.repo)
+        sh(["git", "commit", "-qm", "m"], self.repo)
+        sh(["git", "push", "-q", "origin", "main"], self.repo)
+
+    def upstream(self, path, body):
+        """Someone else's change lands on origin/main."""
+        p = self.repo / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body)
+        sh(["git", "add", "-A"], self.repo)
+        sh(["git", "commit", "-qm", f"upstream {path}"], self.repo)
+        sh(["git", "push", "-q", "origin", "main"], self.repo)
+
+
+class Refresh(Remote):
+    def test_clean_refresh_with_the_same_change_carries_reviews(self):
+        self.configure(refresh={"max_behind_commits": 0})
+        run, wt = self.to_build()
+        self.built(run, wt)
+        old = self.store().run(run).head()
+        self.upstream("docs/other.md", "x\n")
+        n = self.nxt(run)
+        self.assertEqual(("refresh", f"factory refresh {run}"), (n["stage"], n["command"]))
+        self.assertIn("1 commits behind origin/main", n["why"])
+        self.assertNotEqual(0, self.f("pr", run, ok=False).returncode)
+        rec = json.loads(self.f("refresh", run).stdout)
+        self.assertEqual("carried", rec["state"])
+        r = self.store().run(run)
+        head = r.head()
+        self.assertEqual(old, r.reviews_at(head)["code"]["carried_from"])
+        self.assertEqual(["src/b.txt"], r.changed_files())
+        self.assertEqual("verify", self.nxt(run)["stage"], "only verify runs again")
+        self.f("verify", run)
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.assertEqual(0, len(r.failed_shas()))
+        self.assertIn(f"carried over from `{old[:12]}`", r.pr_body())
+        self.assertEqual("carried", board.describe(r)["refresh"]["state"])
+
+    def test_clean_refresh_with_a_changed_patch_is_reviewed_again(self):
+        self.configure(refresh={"max_behind_commits": 0})
+        run, wt = self.to_build()
+        self.built(run, wt, "src/m.txt", "".join(f"{i}\n" for i in range(1, 11)).replace("4\n", "four\n"))
+        self.upstream("src/m.txt", "".join(f"{i}\n" for i in range(1, 11)).replace("6\n", "six\n"))
+        rec = json.loads(self.f("refresh", run).stdout)
+        self.assertEqual("clean", rec["state"])
+        self.f("verify", run)
+        self.assertEqual("review", self.nxt(run)["stage"])
+
+    def test_conflicts_go_to_the_builder_even_without_a_behind_limit(self):
+        self.configure(refresh={"max_behind_commits": None})
+        run, wt = self.to_build()
+        self.built(run, wt, "src/A.java", "class A { int mine; }\n")
+        self.upstream("docs/x.md", "x\n")
+        self.assertEqual("pr", self.nxt(run)["stage"], "behind but not conflicting, with no limit")
+        self.upstream("src/A.java", "class A { int theirs; }\n")
+        n = self.nxt(run)
+        self.assertEqual(("refresh", ["src/A.java"]), (n["stage"], n["conflicts"]))
+        rec = json.loads(self.f("refresh", run).stdout)
+        self.assertEqual(("conflict", ["src/A.java"]), (rec["state"], rec["files"]))
+        n = self.nxt(run)
+        self.assertEqual(("build", "factory:builder", ["src/A.java"]), (n["stage"], n["agent"], n["conflicted_files"]))
+        self.assertIn("resolve the merge conflicts", n["reason"])
+        self.assertEqual("build", self.nxt(run)["stage"], "reroute and next leave an open merge alone")
+        (wt / "src" / "A.java").write_text("class A { int mine; int theirs; }\n")
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-q", "--no-edit"], wt)
+        r = self.store().run(run)
+        self.assertEqual(sorted(["src/A.java", "src/b.txt"]) if False else ["src/A.java"], r.changed_files())
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("verify", run)
+        self.assertEqual("review", self.nxt(run)["stage"], "a resolved conflict is reviewed again")
+        self.assertTrue(board.describe(r)["refresh"]["resolved"])
+
+    def test_open_pr_is_refreshed_only_on_conflict(self):
+        self.configure(refresh={"max_behind_commits": 0})
+        run, wt = self.to_build()
+        self.built(run, wt)
+        self.f("pr", run)
+        self.upstream("docs/x.md", "x\n")
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        self.upstream("src/b.txt", "theirs\n")
+        self.assertEqual("refresh", self.nxt(run)["stage"])
+
+    def test_refresh_refuses_when_not_needed(self):
+        run, wt = self.to_build()
+        self.built(run, wt)
+        p = self.f("refresh", run, ok=False)
+        self.assertIn("does not need a refresh", p.stderr)
+
+
+class Conflicts(Throughput):
+    def test_conflicting_branches_are_predicted_and_shown(self):
+        a, wa = self.new("first")
+        b, wb = self.new("second")
+        c, wc = self.new("third")
+        self.commit(wa, "src/A.java", "class A { int a; }\n")
+        self.commit(wb, "src/A.java", "class A { int b; }\n")
+        self.commit(wc, "src/C.java", "class C {}\n")
+        rec = json.loads(self.f("conflicts").stdout)
+        if not rec["supported"]:
+            self.skipTest("git older than 2.38")
+        self.assertEqual([(a, b, ["src/A.java"])], [(p["a"], p["b"], p["files"]) for p in rec["pairs"]])
+        sys.path.insert(0, str(ROOT / "lib"))
+        import dashboard
+        snap = dashboard.Snapshots([self.store()]).take()
+        runs = {r["id"]: r for r in snap["repos"][0]["runs"]}
+        self.assertEqual([{"with": b, "files": ["src/A.java"]}], runs[a]["conflicts"])
+        self.assertEqual([], runs[c]["conflicts"])
+        # A new commit makes the prediction stale until it is computed again.
+        self.commit(wa, "src/A.java", "class A { int b; }\n")
+        runs = {r["id"]: r for r in dashboard.Snapshots([self.store()]).take()["repos"][0]["runs"]}
+        self.assertEqual([], runs[a]["conflicts"])
+
+
+class Autopilot(Throughput):
+    def setUp(self):
+        super().setUp()
+        self.bin = Path(self.tmp.name) / "bin"
+        self.bin.mkdir()
+        self.calls = Path(self.tmp.name) / "claude.log"
+        (self.bin / "claude").write_text(f'#!/bin/sh\necho "$@" >> "{self.calls}"\necho started\n')
+        (self.bin / "claude").chmod(0o755)
+        self.configure(autopilot={"interval_seconds": 60, "stale_seconds": 30, "agent_timeout_seconds": 30})
+
+    def age(self, run):
+        """Make the run's launches look a minute old, as if its session had gone quiet."""
+        path = self.store().run(run).dir / "events.jsonl"
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        lines = [json.loads(l) for l in path.read_text().splitlines()]
+        path.write_text("".join(json.dumps({**e, "ts": old} if e["kind"] in ("launched", "relaunched") else e) + "\n"
+                                for e in lines))
+
+    def pilot(self, *args, ok=True):
+        env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}
+        p = subprocess.run([*CLI, "autopilot", *args], cwd=self.repo, capture_output=True, text=True, env=env)
+        if ok and p.returncode != 0:
+            raise AssertionError(p.stdout + p.stderr)
+        return p
+
+    def epic(self, n=2):
+        items = [{"key": f"i{k}", "title": f"item {k}", "description": "d", "depends_on": [], "touches": [f"i{k}/"],
+                  "acceptance_criteria": ["ok"]} for k in range(n)]
+        e = json.loads(self.f("epic", "new", "--title", "big", stdin="epic").stdout)["epic"]
+        self.f("epic", "plan", e, stdin=json.dumps({"items": items}))
+        self.human(json.loads(self.f("epic", "show", e).stdout)["approval_command"])
+        return e
+
+    def test_dispatches_resumes_and_stalls_only_autopilot_epics(self):
+        self.configure(epic={"max_active": 1, "exclusive_paths": [], "hold_on_overlap": False})
+        e = self.epic()
+        other = self.epic()
+        tick = json.loads(self.pilot("--once").stdout)
+        self.assertEqual([], tick["actions"], "nothing happens while the autopilot is off for every epic")
+        self.assertIn("autopilot on", self.f("epic", "autopilot", e, "on").stdout)
+        tick = json.loads(self.pilot("--once").stdout)
+        self.assertEqual(1, len(tick["actions"]), tick)
+        show = json.loads(self.f("epic", "show", e).stdout)
+        self.assertTrue(show["autopilot"])
+        self.assertEqual(["active", "ready"], [i["state"] for i in show["items"]], "epic.max_active is respected")
+        run = show["items"][0]["run"]
+        self.assertEqual(1, len(self.calls.read_text().splitlines()))
+        self.assertIn(f"/factory:run {run}", self.calls.read_text())
+        self.assertEqual([None, None], [i["run"] for i in json.loads(self.f("epic", "show", other).stdout)["items"]])
+        # A fresh launch counts as a live session; after stale_seconds it is resumed.
+        self.assertEqual([], json.loads(self.pilot("--once").stdout)["actions"])
+        r = self.store().run(run)
+        for k in range(3):
+            self.age(run)
+            tick = json.loads(self.pilot("--once").stdout)
+            self.assertEqual([f"{run}: resumed at discovery"], tick["actions"], k)
+        n = self.nxt(run)
+        self.assertEqual(("stalled", "session", "discovery"), (n["stage"], n["agent"], n["stalled_stage"]))
+        self.age(run)
+        self.assertEqual([], json.loads(self.pilot("--once").stdout)["actions"], "a run that needs a human is left alone")
+        self.human(n["approval_command"])
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        # A live session (recent tool use) is never resumed.
+        fl.write_json(r.dir / "heartbeat.json", {"ts": fl.now(), "tool": "Read"})
+        self.assertEqual([], json.loads(self.pilot("--once").stdout)["actions"])
+        status = json.loads(self.pilot("--status").stdout)
+        self.assertFalse(status["alive"])
+        self.assertTrue(status["last_tick"])
+        self.f("epic", "autopilot", e, "off")
+        self.assertFalse(json.loads(self.f("epic", "show", e).stdout)["autopilot"])
+
+    def test_one_autopilot_per_repository(self):
+        holder = subprocess.Popen(["sleep", "30"])
+        try:
+            store = self.store()
+            store.root.mkdir(parents=True, exist_ok=True)
+            fl.write_json(store.root / "autopilot.json", {"pid": holder.pid, "last_tick": fl.now()})
+            p = self.pilot("--once", ok=False)
+            self.assertEqual(2, p.returncode)
+            self.assertIn("already running", p.stderr)
+            sys.path.insert(0, str(ROOT / "lib"))
+            import dashboard
+            pilot = dashboard.Snapshots([store]).take()["repos"][0]["autopilot"]
+            self.assertTrue(pilot["alive"])
+            self.assertNotIn("age", pilot)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_launch_failure_is_reported(self):
+        e = self.epic(1)
+        self.f("epic", "autopilot", e, "on")
+        (self.bin / "claude").write_text("#!/bin/sh\necho nope >&2\nexit 3\n")
+        tick = json.loads(self.pilot("--once").stdout)
+        self.assertIn("could not launch: nope", tick["errors"][0])
+        run = json.loads(self.f("epic", "show", e).stdout)["items"][0]["run"]
+        feed = [x["text"] for x in board.describe(self.store().run(run))["feed"]]
+        self.assertTrue(any("could not start a session" in t for t in feed), feed)
+
+    def test_approve_and_epic_skills_hand_runs_to_the_autopilot(self):
+        approve = (ROOT / "skills" / "approve" / "SKILL.md").read_text()
+        self.assertIn("autopilot resumes it within a minute", approve)
+        epic = (ROOT / "skills" / "epic" / "SKILL.md").read_text()
+        for word in ("Start autopilot for this epic?", "factory epic autopilot", "factory autopilot --detach"):
+            self.assertIn(word, epic)
+        run = (ROOT / "skills" / "run" / "SKILL.md").read_text()
+        for word in ("review_url", "spec_path", "board_command", "factory refresh"):
+            self.assertIn(word, run)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
