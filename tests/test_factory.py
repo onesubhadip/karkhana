@@ -1015,6 +1015,19 @@ class Spend(Base):
                                           "merged": "2026-12-01T10:00:00Z"})
         self.assertEqual("2026-12-01T10:00:00Z", self.spend(run)["ended"])
 
+    def test_overflowing_usage_record_is_skipped(self):
+        run, _ = self.new()
+        r = fl.Store(str(self.repo)).run(run)
+        ts = self.ts(100)
+        (r.dir / "usage.jsonl").write_text(
+            f'{{"ts": "{ts}", "agent": "factory:builder", "agent_id": "b1", "input": 5, "output": 7}}\n'
+            f'{{"ts": "{ts}", "agent": "factory:builder", "agent_id": "b2", "input": 1e400}}\n'
+            f'{{"ts": "{ts}", "agent": "factory:builder", "agent_id": "b1", "output": 1e400}}\n')
+        d = board.describe(fl.Store(str(self.repo)).run(run))
+        self.assertEqual(run, d["id"])
+        self.assertEqual({"input": 5, "output": 7, "cache_read": 0, "cache_write": 0, "agents": 1, "partial": False},
+                         d["spend"]["tokens"])
+
 
 class Dashboard(Base):
     @contextlib.contextmanager

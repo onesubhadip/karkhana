@@ -171,7 +171,7 @@ def usage(run: fl.Run) -> list[dict]:
             rec = {"ts": str(r["ts"]), "agent": str(r["agent"]), "agent_id": r.get("agent_id"),
                    "partial": bool(r.get("partial")), **{k: int(r.get(k) or 0) for k in TOKENS}}
             epoch(rec["ts"])
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             continue
         key = rec["agent_id"]
         if isinstance(key, str) and key in where:
