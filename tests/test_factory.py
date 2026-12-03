@@ -1410,8 +1410,8 @@ class Routing(Base):
         self.assertEqual([], list(runs.iterdir()) if runs.exists() else [])
         wts = self.repo / ".claude" / "worktrees"
         self.assertEqual([], list(wts.glob("factory-*")) if wts.exists() else [])
-        # A follow-up of an existing run is recorded.
-        first, _ = self.new()
+        # A follow-up of a done run is recorded.
+        first, _ = FollowUp.done_run(self)
         r = store.create_run("t", "please add a thing", fetch=False, follow_up=first)
         self.assertEqual((first, "full"), (r.follow_up, r.lane))
         self.assertEqual("quick", store.create_run("q", QUICK_INTAKE, fetch=False, lane="quick").lane)
@@ -2081,6 +2081,98 @@ class FollowUp(Base):
     def new_follow_up(self, parent, intake=FOLLOW_INTAKE, title="follow up"):
         d = json.loads(self.f("new", "--title", title, "--follow-up", parent, stdin=intake).stdout)
         return d["run"], Path(d["worktree"])
+
+    def merged(self, run, wt):
+        """Record a merged PR directly, as `factory sync` would for a run merged on the host."""
+        head = sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+        fl.write_json(self.run_dir(run) / "artifacts" / "pr.json",
+                      {"url": "https://example.test/pr/1", "sha": head, "merged": "2026-12-01T10:00:00Z"})
+        self.assertEqual("done", self.nxt(run)["stage"])
+
+    def footprint(self):
+        runs = self.repo / ".git" / "factory" / "runs"
+        wts = self.repo / ".claude" / "worktrees"
+        return (sorted(p.name for p in runs.iterdir()) if runs.exists() else [],
+                sorted(p.name for p in wts.glob("factory-*")) if wts.exists() else [],
+                sh(["git", "branch", "--list", "factory/*"], self.repo).stdout)
+
+    def test_follow_up_copies_parent_spec(self):
+        parent, _ = self.done_run()
+        run, _ = self.new_follow_up(parent)
+        meta = self.meta(run)
+        self.assertEqual((parent, "full"), (meta["follow_up"], meta["lane"]))
+        self.assertEqual(self.store().run(parent).spec_hash(), meta["inherited_spec"])
+        self.assertEqual(meta["inherited_spec"], self.store().run(run).spec_hash())
+        mine, theirs = self.run_dir(run) / "artifacts", self.run_dir(parent) / "artifacts"
+        for name in ("spec.md", "plan.json", "discovery.md", "questions.json", "answers.md"):
+            self.assertEqual((theirs / name).read_bytes(), (mine / name).read_bytes(), name)
+        self.assertEqual(FOLLOW_INTAKE.strip() + "\n", (mine / "intake.md").read_text())
+        for name in ("plan-reviews.json", "approvals.json", "build.json", "pr.json", "feedback.json"):
+            self.assertTrue((theirs / name).exists() or name == "feedback.json", name)
+            self.assertFalse((mine / name).exists(), name)
+        created = [e for e in self.store().run(run).events() if e["kind"] == "created"]
+        self.assertEqual(1, len(created))
+        self.assertIn(f"follow-up of {parent}", created[0]["detail"])
+
+    def test_follow_up_refuses_bad_parents(self):
+        def unfinished():
+            return self.new("unfinished")[0]
+
+        def cancelled():
+            run, _ = self.new("cancelled")
+            self.f("cancel", run, "--reason", "not needed")
+            return run
+
+        def quick():
+            d = json.loads(self.f("new", "--title", "quick", "--quick", stdin=QUICK_INTAKE).stdout)
+            run, wt = d["run"], Path(d["worktree"])
+            self.commit(wt, "src/greet.txt", "hello\n")
+            self.merged(run, wt)
+            return run
+
+        def resubmitted():
+            run, wt = self.done_run("resubmitted")
+            self.spec(run, wt, SPEC + "v2")
+            return run
+
+        def resubmitted_follow_up():
+            parent, _ = self.done_run("grandparent")
+            run, wt = self.new_follow_up(parent, title="resubmitted follow up")
+            self.commit(wt, "src/Log.java", "class Log {}\n")
+            self.report(run, wt)
+            self.merged(run, wt)
+            self.spec(run, wt, SPEC + "v2")
+            return run
+
+        def never_built():
+            run, wt = self.done_run("never built")
+            self.spec(run, wt, SPEC + "v2")
+            r = self.store().run(run)
+            r.plan_review(r.spec_hash(), json.dumps(OK))
+            self.assertEqual("done", self.nxt(run)["stage"])
+            return run
+
+        cases = [
+            ("unknown", lambda: "nope", [], ["unknown run: nope"]),
+            ("unfinished", unfinished, [], ["is at stage discovery, not done"]),
+            ("cancelled", cancelled, [], ["is at stage cancelled, not done"]),
+            ("quick lane", quick, [], ["has no spec to inherit"]),
+            ("resubmitted spec", resubmitted, [], ["current spec was never approved"]),
+            ("resubmitted follow-up", resubmitted_follow_up, [], ["current spec was never approved"]),
+            ("never built", never_built, [], ["current spec was never built"]),
+            ("with --quick", lambda: self.done_run("valid"), ["--quick"], ["cannot use the quick lane"]),
+        ]
+        for name, make, extra, words in cases:
+            with self.subTest(name):
+                parent = make()
+                parent = parent[0] if isinstance(parent, tuple) else parent
+                before = self.footprint()
+                p = self.f("new", "--title", "follow up", "--follow-up", parent, *extra, stdin=FOLLOW_INTAKE, ok=False)
+                self.assertNotEqual(0, p.returncode)
+                for w in words:
+                    self.assertIn(w, p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertEqual(before, self.footprint())
 
     def test_follow_up_hidden_from_help(self):
         self.assertNotIn("--follow-up", self.f("new", "--help").stdout)

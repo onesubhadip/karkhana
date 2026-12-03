@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -501,10 +502,14 @@ class Store:
             raise FactoryError("the request is empty; describe what should be built")
         if lane not in LANES:
             raise FactoryError("lane must be full or quick")
+        if follow_up is not None and lane == "quick":
+            raise FactoryError("a follow-up run inherits its parent's spec and cannot use the quick lane")
         if lane == "quick":
             check_quick_intake(intake)
+        parent = inherited = None
         if follow_up is not None:
-            self.run(follow_up)     # raises "unknown run: ..."
+            parent = self.run(follow_up)     # raises "unknown run: ..."
+            inherited = self._inheritable_spec(parent)
         start = base
         # Network outside the lock, so a slow fetch never blocks other factories starting.
         if fetch and remotes:
@@ -521,15 +526,44 @@ class Store:
             git(["worktree", "add", "-q", "-b", branch, str(wt), base_sha], self.main)
             (wt / WORK_DIR).mkdir(exist_ok=True)
             d = self.run_dir(run_id)
-            write_json(d / "run.json", {
+            meta = {
                 "id": run_id, "title": title, "branch": branch, "base": base, "base_sha": base_sha,
                 "worktree": str(wt), "epic": epic, "item": item, "created": now(), "ticket": ticket,
                 "lane": lane, "follow_up": follow_up,
-            })
+            }
+            if parent is not None:
+                meta["inherited_spec"] = inherited
+            write_json(d / "run.json", meta)
             write_text(d / "artifacts" / "intake.md", intake.strip() + "\n")
+            if parent is not None:
+                # Byte for byte, so the new run's spec_hash() equals inherited_spec.
+                for name in ("spec.md", "plan.json", "discovery.md", "questions.json", "answers.md"):
+                    if (parent.art / name).exists():
+                        shutil.copyfile(parent.art / name, d / "artifacts" / name)
         r = Run(self, run_id)
-        r.event("created", f"branch {branch} from {base}@{base_sha[:8]}" + (f", ticket {ticket}" if ticket else ""))
+        r.event("created", f"branch {branch} from {base}@{base_sha[:8]}" + (f", ticket {ticket}" if ticket else "")
+                + (f", follow-up of {follow_up}" if follow_up else ""))
         return r
+
+    @staticmethod
+    def _inheritable_spec(parent: "Run") -> str:
+        """The spec hash a follow-up of `parent` inherits. Refuses a parent that is not merged, has
+        no spec, or whose current spec was never approved or never built, because a follow-up skips
+        the plan gates on the strength of the parent's."""
+        stage = parent.next()["stage"]
+        if stage != "done":
+            raise FactoryError(f"run {parent.id} is at stage {stage}, not done; only a merged run can be followed up")
+        if parent.text("spec.md") is None or parent.data("plan.json") is None:
+            raise FactoryError(f"run {parent.id} has no spec to inherit; start a new run instead")
+        h = parent.spec_hash()
+        reviewed = any(v.get("spec_hash") == h and v.get("verdict") == "approve"
+                       for v in parent.data("plan-reviews.json", []))
+        if not (reviewed or parent.approvals(("awaiting_plan_approval", "plan_stuck"), h) or parent.inherits_spec(h)):
+            raise FactoryError(f"run {parent.id}'s current spec was never approved; start a new run instead")
+        build = parent.data("build.json") or {}
+        if build.get("key", build.get("spec_hash")) != h:
+            raise FactoryError(f"run {parent.id}'s current spec was never built; start a new run instead")
+        return h
 
     def _exclude(self):
         path = self.common / "info" / "exclude"
@@ -643,6 +677,14 @@ class Run:
     @property
     def follow_up(self) -> str | None:
         return self.meta.get("follow_up")
+
+    def inherits_spec(self, spec_hash=None) -> bool:
+        """True while this follow-up run's spec is still the one it inherited from its parent.
+        `spec_hash` saves reading the files again when the caller already has the current hash."""
+        inherited = self.meta.get("inherited_spec")
+        if not (self.follow_up and inherited):
+            return False
+        return (spec_hash if spec_hash is not None else self.spec_hash()) == inherited
 
     def set_lane(self, lane: str, reasons: list[str]) -> bool:
         """Move the run to another lane, recorded as a `rerouted` event. False when it is already there."""
