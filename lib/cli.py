@@ -217,7 +217,11 @@ def main(argv) -> int:
             if a.launch:
                 launch(run, True)
         elif a.cmd == "next":
-            out(store.run(a.run).next())
+            # The only caller of next() that may change the lane: a quick run whose head breaks a
+            # limit moves to the full lane before its next step is decided. next() itself stays a read.
+            run = store.run(a.run)
+            run.reroute()
+            out(run.next())
         elif a.cmd == "triage":
             run = store.run(a.run)
             # Not inside Run.triage(): that dict goes verbatim into `next` and the reviewer prompts.

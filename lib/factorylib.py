@@ -33,7 +33,7 @@ SPEC_SECTIONS = {
 LANES = ("full", "quick")
 # Events that mean the run moved forward. Agent attempts are counted since the last one.
 PROGRESS = {"created", "submitted", "plan_review", "review", "verify", "approved", "feedback",
-            "pr", "ticket", "merged"}
+            "pr", "ticket", "merged", "rerouted"}
 
 DEFAULT_CONFIG = {
     "base_branch": "main",
@@ -659,6 +659,26 @@ class Run:
             self.event("rerouted", f"{old} -> {lane}: " + "; ".join(reasons))
         return True
 
+    def reroute(self) -> list[str]:
+        """Move a quick run whose current diff breaks a quick-lane limit, or needs a reviewer other
+        than code, to the full lane. Returns the reasons, or [] when nothing moved. Decided from git
+        and config alone, on the current head, so it runs again on every new commit."""
+        pr = self.data("pr.json") or {}
+        if self.meta.get("cancelled") or pr.get("merged"):
+            return []
+        if self.lane != "quick" or not self.wt.exists() or self.head() == self.meta["base_sha"]:
+            return []
+        triage = self.triage()
+        reasons = self.quick_lane()["reasons"] + triage["security_reasons"] + triage["jvm_reasons"]
+        if reasons:
+            self.set_lane("full", reasons)
+        return reasons
+
+    def _refuse_if_rerouted(self):
+        reasons = self.reroute()
+        if reasons:
+            raise FactoryError(f"run moved to the full lane: {'; '.join(reasons)}; run `factory next {self.id}`")
+
     def locked(self):
         return self.store.lock(f"run-{self.id}")
 
@@ -841,6 +861,7 @@ class Run:
     def review(self, reviewer: str, commit: str, raw: str):
         if reviewer not in REVIEWERS:
             raise FactoryError(f"reviewer must be one of {REVIEWERS}")
+        self._refuse_if_rerouted()
         head = self.head()
         if len(commit) < 8 or not head.startswith(commit):
             raise FactoryError(f"review is for {commit[:8]} but HEAD is {head[:8]}; review again")
@@ -934,6 +955,7 @@ class Run:
         return read_json(self.art / "verify" / f"{head[:12]}.json")
 
     def verify(self) -> dict:
+        self._refuse_if_rerouted()
         cfg = self.store.config()
         cmds, limit = cfg["verify"], cfg["verify_timeout_seconds"]
         if not cmds:
@@ -1254,6 +1276,7 @@ class Run:
         return "\n".join(lines) + "\n"
 
     def open_pr(self) -> dict:
+        self._refuse_if_rerouted()
         n = self.next()
         if n["stage"] != "pr":
             raise FactoryError(f"gates not satisfied; run is at stage {n['stage']}")

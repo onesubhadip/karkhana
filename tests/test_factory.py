@@ -1902,6 +1902,125 @@ class QuickLane(Base):
         self.assertEqual("quick", self.meta(run)["lane"])
         self.assertEqual([], self.events(run, "rerouted"))
 
+    def head(self, wt):
+        return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+
+    def commits(self, run, wt):
+        return sh(["git", "rev-list", f"{self.meta(run)['base_sha']}..HEAD"], wt).stdout.split()
+
+    def assert_rerouted(self, run, wt, reason, commit):
+        self.assertEqual("full", self.meta(run)["lane"])
+        last = self.events(run, "rerouted")[-1]
+        self.assertTrue(last["detail"].startswith("quick -> full:"), last)
+        self.assertIn(reason, last["detail"])
+        self.assertIn(commit, self.commits(run, wt))
+
+    def test_quick_reroutes_on_each_reason(self):
+        cases = [
+            ("too many lines", "src/big.txt", self.lines(61), "61 changed lines, over the limit of 60"),
+            ("risk path", "lib/hooks.py", "x = 1\n", "risk path changed: lib/hooks.py"),
+            ("dependency", "package.json", '{"name": "x"}\n', "new dependency: lines added to package.json"),
+            ("security signal", "src/b.py", 'subprocess.run(["ls"])\n', "added lines match security signals"),
+            ("jvm signal", "src/B.java", "volatile int x;\n", "added lines match performance signals"),
+        ]
+        for name, path, body, reason in cases:
+            with self.subTest(name):
+                run, wt = self.new_quick(name)
+                self.commit(wt, path, body)
+                head = self.head(wt)
+                n = self.nxt(run)
+                self.assert_rerouted(run, wt, reason, head)
+                self.assertEqual("discovery", n["stage"])
+                self.assertEqual(1, len(self.events(run, "rerouted")))
+                self.nxt(run)
+                self.assertEqual(1, len(self.events(run, "rerouted")), "a full run is never rerouted again")
+
+    def test_reroute_then_full_lane_rebuilds_on_commits(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.commit(wt, "src/big.txt", self.lines(61))
+        head = self.head(wt)
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual(("awaiting_plan_approval", PLAN["acceptance_criteria"]),
+                         (gate["stage"], gate["acceptance_criteria"]))
+        self.human(gate["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        self.assertEqual(head, self.head(wt))
+        self.assertEqual(2, len(self.commits(run, wt)))
+
+    def test_fix_commit_over_limit_reroutes(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"])
+        self.code_review(run, n["sha"], BAD)
+        n = self.nxt(run)
+        self.assertEqual(("build", "address review findings"), (n["stage"], n["reason"]))
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.commit(wt, "src/greet.txt", "hello\n" + self.lines(60))
+        head = self.head(wt)
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        self.assert_rerouted(run, wt, "61 changed lines", head)
+
+    def test_direct_verify_review_pr_on_ineligible_quick_head_refused(self):
+        approve = {**OK, "criteria": [{"status": "met", "evidence": "GreetTest#hello"}] * len(QUICK_CRITERIA)}
+        for cmd in ("verify", "review", "pr"):
+            with self.subTest(cmd):
+                run, wt = self.new_quick(f"direct {cmd}")
+                self.commit(wt, "src/big.txt", self.lines(61))
+                head = self.head(wt)
+                if cmd == "review":
+                    p = self.f("review", run, "code", head, stdin=json.dumps(approve), ok=False)
+                else:
+                    p = self.f(cmd, run, ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("moved to the full lane", p.stderr)
+                art = self.run_dir(run) / "artifacts"
+                self.assertFalse((art / "verify" / f"{head[:12]}.json").exists())
+                self.assertFalse((art / "reviews" / f"{head[:12]}-code.json").exists())
+                self.assertFalse((art / "pr.json").exists())
+                self.assertEqual("full", self.meta(run)["lane"])
+                self.assertEqual(1, len(self.events(run, "rerouted")))
+        # The same review is accepted on a quick head within the limits.
+        run, wt = self.new_quick("direct review ok")
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.f("review", run, "code", self.head(wt), stdin=json.dumps(approve))
+
+    def test_eligible_quick_run_is_not_rerouted(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.assertEqual("build", self.nxt(run)["stage"])
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("verify", run)
+        self.assertEqual("review", self.nxt(run)["stage"])
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual([], self.events(run, "rerouted"))
+
+    def test_finished_quick_run_is_not_rerouted(self):
+        for how, stage in (("cancelled", "cancelled"), ("merged", "done")):
+            with self.subTest(how):
+                run, wt = self.new_quick(how)
+                self.commit(wt, "src/big.txt", self.lines(61))
+                if how == "cancelled":
+                    self.f("cancel", run, "--reason", "not needed")
+                else:
+                    fl.write_json(self.run_dir(run) / "artifacts" / "pr.json",
+                                  {"url": "https://example.test/pr/1", "sha": self.head(wt),
+                                   "merged": "2026-12-01T10:00:00Z"})
+                self.assertEqual(stage, self.nxt(run)["stage"])
+                self.assertEqual("quick", self.meta(run)["lane"])
+                self.assertEqual([], self.events(run, "rerouted"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
