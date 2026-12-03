@@ -313,14 +313,26 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
                  None) if spec else None
     reviews = [v for v in run.data("plan-reviews.json", []) if v["spec_hash"] == spec]
     last = reviews[-1] if reviews else None
-    built = bool(spec) and (run.data("build.json") or {}).get("spec_hash") == spec
+    # The same inputs as skip_plan in Run.next(), so the board skips exactly the gates next() skips.
+    quick = run.lane == "quick"
+    inherited = not quick and run.inherits_spec(spec) and not run.open_feedback("plan", spec)
+    # Bound like next(): to the intake in the quick lane, to the spec otherwise.
+    key = run.build_key()
+    build = run.data("build.json") or {}
+    built = bool(key) and build.get("key", build.get("spec_hash")) == key
     pr = s["pr"] or {}
     out = []
 
     def gate(key, label, by, state, at=None, note=""):
         out.append({"key": key, "label": label, "by": by, "state": state, "at": at, "note": note})
 
-    if last and last["verdict"] == "approve":
+    if quick:
+        gate("plan_review", "Plan review", "agent", "skipped",
+             note="Quick lane: the intake is the spec, so there is no plan to review")
+    elif inherited:
+        gate("plan_review", "Plan review", "agent", "inherited",
+             note=f"Inherited from run {run.follow_up}, where this spec was approved")
+    elif last and last["verdict"] == "approve":
         gate("plan_review", "Plan review", "agent", "passed", last["ts"], last["summary"])
     elif last and human:
         gate("plan_review", "Plan review", "agent", "overridden", last["ts"], "Rejected, then overridden by you")
@@ -329,7 +341,12 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
     else:
         gate("plan_review", "Plan review", "agent", "running" if "plan-reviewer" in active else "pending")
 
-    if human:
+    if quick:
+        gate("plan_approval", "Your approval", "you", "skipped", note="Quick lane: there is no plan to approve")
+    elif inherited:
+        gate("plan_approval", "Your approval", "you", "inherited",
+             note=f"Inherited from run {run.follow_up}, where this spec was approved")
+    elif human:
         gate("plan_approval", "Your approval", "you", "passed", human["ts"], "You approved this version of the spec")
     elif stage in ("awaiting_plan_approval", "plan_stuck"):
         gate("plan_approval", "Your approval", "you", "waiting", note="Waiting for you")

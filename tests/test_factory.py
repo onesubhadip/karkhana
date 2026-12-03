@@ -1946,6 +1946,29 @@ class QuickLane(Base):
         self.assertEqual("discover", c["timeline"][-1]["column"])
         self.assertEqual(self.events(run, "rerouted")[-1]["ts"], c["since"])
 
+    def gates(self, run):
+        return {g["key"]: g for g in board.describe(self.store().run(run))["gates"]}
+
+    def test_board_skips_plan_gates_and_shows_checks(self):
+        run, wt = self.new_quick()
+        g = self.gates(run)
+        for key in ("plan_review", "plan_approval"):
+            self.assertEqual("skipped", g[key]["state"], key)
+            self.assertTrue(g[key]["note"].startswith("Quick lane:"), g[key])
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        g = self.gates(run)
+        self.assertEqual(("passed", "pending"), (g["verify"]["state"], g["code"]["state"]))
+        self.code_review(run, self.head(wt))
+        self.assertEqual("passed", self.gates(run)["code"]["state"])
+
+        other, _ = self.new_quick("another quick thing")
+        self.store().run(other).set_lane("full", ["x"])
+        g = self.gates(other)
+        self.assertEqual(("pending", "pending"), (g["plan_review"]["state"], g["plan_approval"]["state"]))
+        self.assertEqual("discovery", self.nxt(other)["stage"])
+
     def head(self, wt):
         return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
 
@@ -2326,6 +2349,22 @@ class FollowUp(Base):
         self.assertEqual(("build", self.REASON), (n["stage"], n["reason"]))
         self.assertEqual(self.store().run(parent).spec_hash(), self.meta(grandchild)["inherited_spec"])
         self.assertEqual(child, self.meta(grandchild)["follow_up"])
+
+    def test_board_shows_inherited_plan_gates(self):
+        parent, _ = self.done_run()
+        run, _ = self.new_follow_up(parent)
+        c = board.describe(self.store().run(run))
+        g = {x["key"]: x for x in c["gates"]}
+        for key in ("plan_review", "plan_approval"):
+            self.assertEqual("inherited", g[key]["state"], key)
+            self.assertIn(parent, g[key]["note"])
+        self.assertEqual("build", self.nxt(run)["stage"])
+        self.assertEqual("build", c["timeline"][0]["column"])
+        self.assertEqual(parent, c["follow_up"])
+        self.f("feedback", run, "plan", stdin="write the log to a file instead")
+        g = {x["key"]: x["state"] for x in board.describe(self.store().run(run))["gates"]}
+        self.assertEqual(("pending", "pending"), (g["plan_review"], g["plan_approval"]))
+        self.assertEqual("spec", self.nxt(run)["stage"])
 
     def test_follow_up_hidden_from_help(self):
         self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
