@@ -30,6 +30,7 @@ SPEC_SECTIONS = {
     "Goal": r"^goals?\b", "Non-goals": r"non-?goals?|out of scope", "Design": r"design|approach",
     "Tasks": r"tasks|implementation steps", "Test plan": r"test(ing)? plan|tests",
 }
+LANES = ("full", "quick")
 # Events that mean the run moved forward. Agent attempts are counted since the last one.
 PROGRESS = {"created", "submitted", "plan_review", "review", "verify", "approved", "feedback",
             "pr", "ticket", "merged"}
@@ -442,7 +443,8 @@ class Store:
             n += 1
 
     def create_run(self, title: str, intake: str, base: str | None = None, epic=None, item=None,
-                   fetch=True, ticket: str | None = None) -> "Run":
+                   fetch=True, ticket: str | None = None, lane: str = "full",
+                   follow_up: str | None = None) -> "Run":
         cfg = self.config()
         base = base or cfg["base_branch"]
         # Before anything is fetched or created, so a refused base leaves nothing behind.
@@ -452,6 +454,10 @@ class Store:
             raise FactoryError(f"{ticket!r} does not look like a ticket key such as PRICE-123")
         if not intake.strip():
             raise FactoryError("the request is empty; describe what should be built")
+        if lane not in LANES:
+            raise FactoryError("lane must be full or quick")
+        if follow_up is not None:
+            self.run(follow_up)     # raises "unknown run: ..."
         start = base
         # Network outside the lock, so a slow fetch never blocks other factories starting.
         if fetch and remotes:
@@ -471,6 +477,7 @@ class Store:
             write_json(d / "run.json", {
                 "id": run_id, "title": title, "branch": branch, "base": base, "base_sha": base_sha,
                 "worktree": str(wt), "epic": epic, "item": item, "created": now(), "ticket": ticket,
+                "lane": lane, "follow_up": follow_up,
             })
             write_text(d / "artifacts" / "intake.md", intake.strip() + "\n")
         r = Run(self, run_id)
@@ -524,6 +531,31 @@ class Run:
     @property
     def wt(self) -> Path:
         return Path(self.meta["worktree"])
+
+    @property
+    def lane(self) -> str:
+        """The run's lane; runs from before lanes existed, and unknown values, are full."""
+        lane = self.meta.get("lane")
+        return lane if lane in LANES else "full"
+
+    @property
+    def follow_up(self) -> str | None:
+        return self.meta.get("follow_up")
+
+    def set_lane(self, lane: str, reasons: list[str]) -> bool:
+        """Move the run to another lane, recorded as a `rerouted` event. False when it is already there."""
+        if lane not in LANES:
+            raise FactoryError("lane must be full or quick")
+        if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) for r in reasons):
+            raise FactoryError("a lane change needs a non-empty list of reasons")
+        with self.locked():
+            self.meta = read_json(self.dir / "run.json")
+            old = self.lane
+            if lane == old:
+                return False
+            self.update(lane=lane)
+            self.event("rerouted", f"{old} -> {lane}: " + "; ".join(reasons))
+        return True
 
     def locked(self):
         return self.store.lock(f"run-{self.id}")
@@ -1190,6 +1222,7 @@ class Run:
         events = self.events(limit=40)
         return {
             **{k: self.meta.get(k) for k in ("id", "title", "branch", "worktree", "epic", "item", "created")},
+            "lane": self.lane, "follow_up": self.follow_up,
             "next": n, "stage": n["stage"], "needs_human": bool(n.get("needs_human")),
             "plan_review": plan_reviews[-1] if plan_reviews else None,
             "verify": self.verification(head) if head else None,

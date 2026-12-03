@@ -1245,6 +1245,65 @@ class Routing(Base):
         self.assertNotEqual(0, p.returncode)
         self.assertIn("routing.quick_lane.max_changed_lines", p.stderr)
 
+    def store(self):
+        return fl.Store(str(self.repo))
+
+    def test_new_run_has_full_lane_and_no_follow_up(self):
+        run, _ = self.new()
+        meta = json.loads((self.repo / ".git" / "factory" / "runs" / run / "run.json").read_text())
+        self.assertEqual("full", meta["lane"])
+        self.assertIn("follow_up", meta)
+        self.assertIsNone(meta["follow_up"])
+
+    def test_old_run_without_lane_reads_full(self):
+        run, _ = self.new()
+        path = self.repo / ".git" / "factory" / "runs" / run / "run.json"
+        meta = json.loads(path.read_text())
+        del meta["lane"], meta["follow_up"]
+        fl.write_json(path, meta)
+        r = self.store().run(run)
+        self.assertEqual("full", r.lane)
+        self.assertIsNone(r.follow_up)
+        s = json.loads(json.dumps(r.summary()))
+        self.assertEqual("full", s["lane"])
+        self.assertIsNone(s["follow_up"])
+
+    def test_set_lane_records_rerouted_event(self):
+        run, _ = self.new()
+        r = self.store().run(run)
+        self.assertTrue(r.set_lane("quick", ["small"]))
+        self.assertEqual("quick", self.store().run(run).meta["lane"])
+        self.assertEqual("quick", r.lane)
+        last = r.events()[-1]
+        self.assertEqual("rerouted", last["kind"])
+        self.assertIn("full -> quick: small", last["detail"])
+        count = len(r.events())
+        self.assertFalse(r.set_lane("quick", ["small"]))
+        self.assertEqual(count, len(r.events()))
+        for lane, reasons in (("fast", ["x"]), ("full", []), ("full", "why"), ("full", [1])):
+            with self.assertRaises(fl.FactoryError, msg=(lane, reasons)):
+                r.set_lane(lane, reasons)
+        self.assertEqual("quick", self.store().run(run).lane)
+        self.assertEqual(count, len(r.events()))
+
+    def test_create_run_rejects_bad_lane_and_unknown_follow_up(self):
+        store = self.store()
+        with self.assertRaises(fl.FactoryError) as e:
+            store.create_run("t", "please add a thing", fetch=False, lane="fast")
+        self.assertIn("lane must be full or quick", str(e.exception))
+        with self.assertRaises(fl.FactoryError) as e:
+            store.create_run("t", "please add a thing", fetch=False, follow_up="nope")
+        self.assertIn("unknown run: nope", str(e.exception))
+        runs = self.repo / ".git" / "factory" / "runs"
+        self.assertEqual([], list(runs.iterdir()) if runs.exists() else [])
+        wts = self.repo / ".claude" / "worktrees"
+        self.assertEqual([], list(wts.glob("factory-*")) if wts.exists() else [])
+        # A follow-up of an existing run is recorded.
+        first, _ = self.new()
+        r = store.create_run("t", "please add a thing", fetch=False, follow_up=first)
+        self.assertEqual((first, "full"), (r.follow_up, r.lane))
+        self.assertEqual("quick", store.create_run("q", "please add a thing", fetch=False, lane="quick").lane)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
