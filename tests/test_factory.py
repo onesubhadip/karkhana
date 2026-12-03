@@ -1892,11 +1892,14 @@ class QuickLane(Base):
             self.store().create_run("t", "please add a thing", fetch=False, lane="quick")
         self.assertEqual("full", self.store().create_run("t", "please add a thing", fetch=False).lane)
 
-    def test_new_quick_hidden_from_help(self):
-        self.assertNotIn("--quick", self.f("new", "--help").stdout)
+    def test_new_quick_in_help(self):
+        self.assertIn("--quick", self.f("new", "--help").stdout)
         run, _ = self.new_quick()
         self.assertEqual("quick", self.meta(run)["lane"])
         self.assertEqual("full", self.meta(self.new()[0])["lane"])
+
+    def test_no_suppressed_options(self):
+        self.assertFalse("SUPPRESS" in (ROOT / "lib" / "cli.py").read_text(), "lib/cli.py hides an option")
 
     def build_json(self, run):
         return json.loads((self.run_dir(run) / "artifacts" / "build.json").read_text())
@@ -2628,8 +2631,8 @@ class FollowUp(Base):
         self.assertIn("follow_up", text["plan-reviewer"])
         self.assertIn("or was sent through the plan gates", text["builder"])
 
-    def test_follow_up_hidden_from_help(self):
-        self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
+    def test_follow_up_in_help(self):
+        self.assertIn("--follow-up RUN", self.f("new", "--help").stdout)
         parent, _ = self.done_run()
         run, _ = self.new_follow_up(parent)
         self.assertEqual((parent, "full"), (self.meta(run)["follow_up"], self.meta(run)["lane"]))
