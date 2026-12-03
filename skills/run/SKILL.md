@@ -38,6 +38,7 @@ Run `factory next <run-id>` and act on `action`. Repeat until you stop.
 
 ## Rules
 - If the user replies with changes instead of approving, record their words verbatim: `factory feedback <run> plan --file <file>` before the build, `factory feedback <run> code --file <file>` after it. Then continue the loop. For PR comments, read them with `gh pr view <branch> --comments`, show the user which you intend to act on, and record those as `code` feedback.
+- A follow-up run reuses a finished run's approved spec, so its first step is `ticket` or `build` with no plan gate. Its intake is the follow-up request, so write the PR description from the intake and the build report. If the user asks for a different approach, record it as `factory feedback <run> plan`: that sends the run back to the planner, at any point until the PR is merged.
 - Never approve on the user's behalf, merge, push, write to the factory store, edit `.claude/factory.json` or write code. Hooks enforce this; do not try to work around a denial. Report it.
 - If `factory next` returns the same step right after you carried it out and nothing changed, do not repeat it: report what happened and stop.
 - Keep your own context small. Do not read diffs or large files; the agents do that.
