@@ -2617,6 +2617,17 @@ class FollowUp(Base):
         self.assertEqual([("build", "2026-12-01T10:00:00Z"), ("plan", "2026-12-01T10:05:00Z")],
                          [(x["column"], x["start"]) for x in board.timeline(r, events, "plan", False)])
 
+    def test_agent_prompts_know_follow_ups(self):
+        text = {name: (ROOT / "agents" / f"{name}.md").read_text() for name in ("code-reviewer", "planner",
+                                                                              "plan-reviewer", "builder")}
+        # One paragraph (a line of the step list) tells the reviewer how to read outside_plan.
+        self.assertTrue(any("follow_up" in line and "outside_plan" in line
+                            for line in text["code-reviewer"].splitlines()))
+        self.assertIn("follow_up", text["planner"])
+        self.assertIn("plan_required", text["planner"])
+        self.assertIn("follow_up", text["plan-reviewer"])
+        self.assertIn("or was sent through the plan gates", text["builder"])
+
     def test_follow_up_hidden_from_help(self):
         self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
         parent, _ = self.done_run()
