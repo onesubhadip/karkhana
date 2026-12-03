@@ -33,6 +33,7 @@ BAD = {"verdict": "changes_requested", "summary": "no",
        "findings": [{"severity": "major", "title": "bug", "detail": "null input -> NPE"}]}
 QUICK_CRITERIA = ["greet() returns hello", "greet is covered by a test"]
 QUICK_INTAKE = "Add a greeting helper to src.\n\n## Acceptance criteria\n" + "".join(f"- {c}\n" for c in QUICK_CRITERIA)
+FOLLOW_INTAKE = "Also log each greeting.\n\n## Acceptance criteria\n- greetings are logged\n- it works\n"
 
 
 def verdict_for(reviewer, v, n_criteria=1):
@@ -2044,6 +2045,48 @@ class QuickLane(Base):
         self.code_review(run, head)
         self.assertEqual("quick", self.meta(run)["lane"])
         self.assertEqual([], self.events(run, "rerouted"))
+
+
+class FollowUp(Base):
+    """A follow-up run starts with a finished run's approved spec and skips the plan gates."""
+
+    def store(self):
+        return fl.Store(str(self.repo))
+
+    def run_dir(self, run):
+        return self.repo / ".git" / "factory" / "runs" / run
+
+    def meta(self, run):
+        return json.loads((self.run_dir(run) / "run.json").read_text())
+
+    def done_run(self, title="parent thing"):
+        """A full run with one discovery question and its answer, driven to done."""
+        run, wt = self.new(title)
+        self.discover(run, ["which desk?"])
+        self.f("submit", run, "answers", stdin="rates desk")
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_all(run)
+        self.f("pr", run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_merge", gate["stage"], gate)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        return run, wt
+
+    def new_follow_up(self, parent, intake=FOLLOW_INTAKE, title="follow up"):
+        d = json.loads(self.f("new", "--title", title, "--follow-up", parent, stdin=intake).stdout)
+        return d["run"], Path(d["worktree"])
+
+    def test_follow_up_hidden_from_help(self):
+        self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
+        parent, _ = self.done_run()
+        run, _ = self.new_follow_up(parent)
+        self.assertEqual((parent, "full"), (self.meta(run)["follow_up"], self.meta(run)["lane"]))
 
 
 if __name__ == "__main__":
