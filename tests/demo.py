@@ -1,6 +1,6 @@
 """Simulated factories, so you can watch the board move without spending any tokens.
 
-    python3 tests/demo.py                      live board on http://127.0.0.1:8790/
+    python3 tests/demo.py                      live board on http://127.0.0.1:8790/, the story on a loop
     python3 tests/demo.py --record board.html  the same story as one self-contained page
 
 Everything goes through the real CLI and hooks in a throwaway repository. Only the agents are faked.
@@ -9,6 +9,7 @@ import argparse
 import base64
 import json
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -91,7 +92,7 @@ class Story(t.Base):
                        epic={"max_active": 3, "exclusive_paths": ["VERSION", "*/db/migration/"], "hold_on_overlap": False},
                        autopilot={"interval_seconds": 10, "stale_seconds": 180, "agent_timeout_seconds": 1800},
                        tracker={"provider": "command", "command": {"create": [str(tracker), "{title}"]}})
-        self.wts = {}
+        self.wts, self.held = {}, {}
 
     # what Claude Code's hooks would report
     def hook(self, run, event, agent, **kw):
@@ -306,8 +307,6 @@ class Story(t.Base):
         yield lambda: (self.start(r["cache"], "builder"), self.tool(r["cache"], "builder", "Edit", file_path="src/DayCountCache.java"))
         yield lambda: self.human(self.nxt(r["throttle"])["approval_command"])
         yield lambda: (self.stop(r["curves"], "plan-reviewer"), self.plan_review(r["curves"]))
-        yield lambda: (self.stop(r["contracts"], "planner"), self.write_spec(r["contracts"], "Netting messages"),
-                       self.start(r["contracts"], "plan-reviewer"))
         yield lambda: self.human(f"/factory:feedback {r['curves']} plan Also show each curve's as-of time on the screen")
         yield lambda: self.start(r["curves"], "planner")
         yield self.upstream_change
@@ -317,6 +316,65 @@ class Story(t.Base):
         yield self.resolve_conflict
         yield lambda: (self.approve_plan(r["search"]), self.start(r["search"], "builder"),
                        self.tool(r["search"], "builder", "Write", file_path="src/EntitySearch.java"))
+
+    # The crew: what the sessions the autopilot launches would do, so the epic keeps moving --------
+    def crew(self):
+        """One step for every run of the netting epic: start the agent its stage needs, or finish
+        the one that is running; run the command it waits on; and, after a short hold, play the
+        person at its gates. Returns whether anything happened."""
+        moved = False
+        for run in self.store().runs():
+            if run.meta.get("epic") == self.epic and not run.meta.get("cancelled"):
+                try:
+                    moved |= self.crew_step(run)
+                except AssertionError as e:      # a step the CLI refused: say so, keep the board going
+                    print(f"crew: {run.id}: {str(e).splitlines()[0][:200]}", flush=True)
+        return moved
+
+    def crew_step(self, run):
+        rid, key = run.id, run.meta.get("item") or "item"
+        self.wts[rid] = run.wt
+        n = self.nxt(rid)
+        stage, action = n["stage"], n["action"]
+        if action == "stop":
+            return False
+        if n.get("needs_human"):
+            if stage not in ("awaiting_plan_approval", "awaiting_merge", "awaiting_input"):
+                return False
+            self.held[rid] = self.held.get(rid, 0) + 1
+            if self.held[rid] < 3:               # the person takes a moment to look
+                return True
+            del self.held[rid]
+            if stage == "awaiting_input":
+                self.f("submit", rid, "answers", stdin="Take the recommended options.")
+            else:
+                self.human(n["approval_command"])
+            return True
+        if action == "command":
+            self.f(*n["command"].split()[1:], ok=False)
+            return True
+        roles = [a.split(":", 1)[1] for a in ([n["agent"]] if action == "agent" else n["agents"])]
+        running = set(fl.read_json(run.dir / "active.json", {}).values())
+        todo = [r for r in roles if r not in running]
+        for role in todo:
+            self.start(rid, role)
+            self.tool(rid, role, "Read", file_path=f"src/{key.title()}.java")
+        if todo:
+            return True
+        for role in roles:
+            if role.endswith("-reviewer") and role != "plan-reviewer":
+                self.verdict(rid, role.removesuffix("-reviewer"))
+                continue
+            if role == "analyst":
+                self.discover(rid)
+            elif role == "planner":
+                self.write_spec(rid, run.meta["title"])
+            elif role == "plan-reviewer":
+                self.plan_review(rid)
+            elif role == "builder":
+                self.build(rid, key.title(), f"class {key.title()} {{ /* {fl.now()} */ }}\n")
+            self.stop(rid, role, TOKENS.get(role))
+        return True
 
     def upstream_change(self):
         """Someone else's change to the same file lands on origin/main."""
@@ -399,37 +457,88 @@ def record(story, out):
     print(f"recorded {len(frames)} frames to {out} ({len(page) // 1024} KB)")
 
 
-def live(story, port, pace):
-    story.seed()
+def serve(story, port):
+    """The board and a real autopilot over the story's repository; the board must come up."""
     server = subprocess.Popen([*t.CLI, "dashboard", "--port", str(port)], cwd=story.repo)
     pilot = subprocess.Popen([*t.CLI, "autopilot"], cwd=story.repo, env=fake_claude(story),
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
+    for _ in range(100):
+        if server.poll() is not None:
+            pilot.terminate()
+            raise SystemExit(f"the board did not start on port {port}; is another one running there?")
+        if (fl.read_json(story.store().root / "dashboard.json") or {}).get("pid") == server.pid:
+            return server, pilot
+        time.sleep(0.1)
+    server.kill()
+    pilot.terminate()
+    raise SystemExit(f"the board did not start on port {port}")
+
+
+def play(story, pace, rest):
+    """The scripted scenes, with the crew moving the epic on between them. After the last scene the
+    crew carries on until the epic has nothing left to do (or `rest` seconds pass)."""
+    for scene in story.scenes():
+        story.verify_live() if scene == "verify" else scene()
+        story.crew()
         time.sleep(pace)
-        for scene in story.scenes():
-            if scene == "verify":
-                story.verify_live()
-            else:
-                scene()
+    quiet, until = 0, time.monotonic() + rest
+    while quiet < 3 and time.monotonic() < until:
+        quiet = 0 if story.crew() else quiet + 1
+        time.sleep(pace)
+
+
+def live(port, pace, loop, rest):
+    # Ending the demo with `kill` stops the board and the autopilot too, not just this process.
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)
+    story = Story()
+    story.setUp()
+    story.seed()
+    server, pilot = serve(story, port)
+    rounds = 1
+    try:
+        while True:
             time.sleep(pace)
-        print("story finished; the board stays up until Ctrl+C", flush=True)
-        server.wait()
+            play(story, pace, rest)
+            if not loop:
+                print("story finished; the board stays up until Ctrl+C", flush=True)
+                server.wait()
+                return
+            # Set the next round up while this board stays on screen, then swap boards on the port:
+            # the page reconnects on its own and shows the new round.
+            nxt = Story()
+            nxt.setUp()
+            nxt.seed()
+            pilot.terminate()
+            server.terminate()
+            server.wait()
+            story.tearDown()
+            story, rounds = nxt, rounds + 1
+            server, pilot = serve(story, port)
+            print(f"round {rounds} started", flush=True)
     except KeyboardInterrupt:
         pass
     finally:
         pilot.terminate()
         server.kill()
+        story.tearDown()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--record", metavar="FILE")
     ap.add_argument("--port", type=int, default=8790)
-    ap.add_argument("--pace", type=float, default=4.0)
+    ap.add_argument("--pace", type=float, default=4.0, help="seconds between steps")
+    ap.add_argument("--once", action="store_true", help="play the story once instead of starting over")
+    ap.add_argument("--rest", type=float, default=300, help="how long the crew may carry on after the last scene")
     a = ap.parse_args()
-    story = Story()
-    story.setUp()
-    try:
-        record(story, a.record) if a.record else live(story, a.port, a.pace)
-    finally:
-        story.tearDown()
+    if a.record:
+        story = Story()
+        story.setUp()
+        try:
+            record(story, a.record)
+        finally:
+            story.tearDown()
+    else:
+        live(a.port, a.pace, not a.once, a.rest)

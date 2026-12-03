@@ -147,7 +147,7 @@ Also: `/` or `⌘K` to find any run, ticket or action; `n` for the next thing th
 - **Live** over server-sent events. Activity lines hold a file name, a tool description or a program name, never full commands.
 - **Nothing is fetched from outside.** Preact and htm, Mermaid and IBM Plex Sans are vendored in `lib/web/vendor` with their licences. No npm or build step.
 
-To watch it move without spending tokens: `python3 tests/demo.py`, then open http://127.0.0.1:8790. `python3 tests/demo.py --record board.html` writes the same story as one self-contained page.
+To watch it move without spending tokens: `python3 tests/demo.py`, then open http://127.0.0.1:8790. The story plays on a loop, and between scenes a simulated crew carries the epic's items through every stage to merged (`--once` plays it once, `--pace` sets the seconds between steps). `python3 tests/demo.py --record board.html` writes the same story as one self-contained page.
 
 ## Lanes and routing
 
