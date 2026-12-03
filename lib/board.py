@@ -21,7 +21,7 @@ COLUMN = {
     "done": "done", "cancelled": "done",
 }
 MILESTONES = {"created", "submitted", "plan_review", "approved", "verify", "review", "pr", "feedback",
-              "merged", "ticket"}
+              "merged", "ticket", "rerouted"}
 ROLE = {"code": "Code", "security": "Security", "jvm": "JVM"}
 GATE_NAMES = {"awaiting_plan_approval": "the plan", "plan_stuck": "the plan, overriding the reviewer",
               "fix_stuck": "more fix rounds", "awaiting_merge": "the merge", "stalled": "another attempt",
@@ -56,6 +56,14 @@ def activity(run: fl.Run, limit=40) -> list[dict]:
         with contextlib.suppress(json.JSONDecodeError):
             out.append(json.loads(line))
     return out
+
+
+def rerouted(detail: str) -> tuple[str, str, str] | None:
+    """(old lane, new lane, reasons) from a `rerouted` event's detail, as `Run.set_lane` writes it
+    ("<old> -> <new>: <reasons>"), or None when the detail does not name a known new lane."""
+    lanes, _, reasons = (detail or "").partition(": ")
+    old, arrow, new = lanes.partition(" -> ")
+    return (old, new, reasons) if arrow and new in fl.LANES else None
 
 
 def sentence(event: dict) -> tuple[str, str] | None:
@@ -94,6 +102,11 @@ def sentence(event: dict) -> tuple[str, str] | None:
         return "bad", "Cancelled" + (f": {detail}" if detail else "")
     if kind == "agent_started":
         return "info", agent_name(detail) + " started"
+    if kind == "rerouted":
+        moved = rerouted(detail)
+        if moved:
+            return "info", f"Moved to the {moved[1]} lane" + (f": {moved[2][:200]}" if moved[2] else "")
+        return "info", f"Lane changed: {detail[:200]}" if detail else "Lane changed"
     return None
 
 
@@ -115,6 +128,12 @@ def timeline(run: fl.Run, events: list[dict], column: str, questions: bool) -> l
     """Which column the run sat in, and for how long, replayed from its events."""
     cfg = run.store.config()
     segs: list[dict] = []
+    # A run that started without the plan stages (quick lane, or a follow-up with its inherited
+    # spec) is first drawn in build, where next() put it. Its lane at creation is the old side of
+    # its first lane change, if it ever changed lanes.
+    moves = [m for m in (rerouted(e.get("detail", "")) for e in events if e["kind"] == "rerouted") if m]
+    first_lane = next((m[0] for m in moves if m[0] in fl.LANES), run.lane)
+    start = "build" if first_lane == "quick" or (run.follow_up and run.meta.get("inherited_spec")) else "discover"
 
     def enter(col, ts):
         if segs and segs[-1]["column"] == col:
@@ -126,7 +145,11 @@ def timeline(run: fl.Run, events: list[dict], column: str, questions: bool) -> l
     for e in events:
         k, d, ts = e["kind"], e.get("detail", ""), e["ts"]
         if k == "created":
-            enter("discover", ts)
+            enter(start, ts)
+        elif k == "rerouted":
+            moved = rerouted(d)
+            if moved:
+                enter("build" if moved[1] == "quick" else "discover", ts)
         elif k == "submitted":
             enter({"discovery": "discover" if questions else "plan", "answers": "plan", "spec": "plan",
                    "build-report": "review"}.get(d, segs[-1]["column"] if segs else "discover"), ts)
@@ -290,14 +313,26 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
                  None) if spec else None
     reviews = [v for v in run.data("plan-reviews.json", []) if v["spec_hash"] == spec]
     last = reviews[-1] if reviews else None
-    built = bool(spec) and (run.data("build.json") or {}).get("spec_hash") == spec
+    # The same inputs as skip_plan in Run.next(), so the board skips exactly the gates next() skips.
+    quick = run.lane == "quick"
+    inherited = not quick and run.inherits_spec(spec) and not run.open_feedback("plan", spec)
+    # Bound like next(): to the intake in the quick lane, to the spec otherwise.
+    key = run.build_key()
+    build = run.data("build.json") or {}
+    built = bool(key) and build.get("key", build.get("spec_hash")) == key
     pr = s["pr"] or {}
     out = []
 
     def gate(key, label, by, state, at=None, note=""):
         out.append({"key": key, "label": label, "by": by, "state": state, "at": at, "note": note})
 
-    if last and last["verdict"] == "approve":
+    if quick:
+        gate("plan_review", "Plan review", "agent", "skipped",
+             note="Quick lane: the intake is the spec, so there is no plan to review")
+    elif inherited:
+        gate("plan_review", "Plan review", "agent", "inherited",
+             note=f"Inherited from run {run.follow_up}, where this spec was approved")
+    elif last and last["verdict"] == "approve":
         gate("plan_review", "Plan review", "agent", "passed", last["ts"], last["summary"])
     elif last and human:
         gate("plan_review", "Plan review", "agent", "overridden", last["ts"], "Rejected, then overridden by you")
@@ -306,7 +341,12 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
     else:
         gate("plan_review", "Plan review", "agent", "running" if "plan-reviewer" in active else "pending")
 
-    if human:
+    if quick:
+        gate("plan_approval", "Your approval", "you", "skipped", note="Quick lane: there is no plan to approve")
+    elif inherited:
+        gate("plan_approval", "Your approval", "you", "inherited",
+             note=f"Inherited from run {run.follow_up}, where this spec was approved")
+    elif human:
         gate("plan_approval", "Your approval", "you", "passed", human["ts"], "You approved this version of the spec")
     elif stage in ("awaiting_plan_approval", "plan_stuck"):
         gate("plan_approval", "Your approval", "you", "waiting", note="Waiting for you")

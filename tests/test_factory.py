@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -877,6 +878,67 @@ class Board(Base):
         self.assertEqual("working", c["state"])
         self.assertNotIn("hunter2", json.dumps(c))
         self.assertNotIn("s3cret", json.dumps(c))
+
+    def test_describe_includes_lane_and_follow_up(self):
+        run, _ = self.new()
+        path = self.repo / ".git" / "factory" / "runs" / run / "run.json"
+
+        def routed():
+            c, _ = self.card(run)
+            return c["lane"], c["follow_up"]
+
+        self.assertEqual(("full", None), routed())
+        meta = json.loads(path.read_text())
+        del meta["lane"], meta["follow_up"]
+        fl.write_json(path, meta)
+        self.assertEqual(("full", None), routed())
+        fl.write_json(path, {**meta, "lane": "bogus"})
+        self.assertEqual("full", routed()[0])
+        fl.write_json(path, {**meta, "lane": "quick", "follow_up": "parent-x"})
+        self.assertEqual(("quick", "parent-x"), routed())
+
+    def test_reroute_reads_as_a_sentence(self):
+        run, _ = self.new()
+        r = fl.Store(str(self.repo)).run(run)
+        r.set_lane("quick", ["test"])
+        r.set_lane("full", ["risk path changed: hooks/x.sh"])
+        r.event("rerouted", "garbage")
+        r.event("rerouted", "")
+        r.event("rerouted", "quick -> full: " + "y" * 400)
+        texts = [e["text"] for e in self.card(run)[0]["feed"]]
+        for t in ("Moved to the quick lane: test", "Moved to the full lane: risk path changed: hooks/x.sh",
+                  "Lane changed: garbage", "Lane changed"):
+            self.assertIn(t, texts)
+        long = [t for t in texts if "yyyy" in t]
+        self.assertEqual(1, len(long), texts)
+        self.assertLessEqual(len(long[0]), 230)
+
+    def test_board_ui_shows_route_and_keeps_epic_swimlanes(self):
+        js = (ROOT / "lib" / "web" / "app.js").read_text()
+        css = (ROOT / "lib" / "web" / "app.css").read_text()
+
+        def block(start, end):
+            i = js.index(start)
+            j = js.find(end, i + len(start))
+            return js[i:j if j >= 0 else len(js)]
+
+        for name in ("Card", "Runs", "Drawer"):
+            body = block(f"function {name}(", "\nfunction ")
+            self.assertIn("RouteChip", body, name)
+            if name != "Card":
+                self.assertIn("ParentChip", body, name)
+        self.assertIn("inherited:", block("const GATE = {", "};"))
+        self.assertIn("inherited:", block("const PATHS = {", "};"))
+        clear = next(line for line in block("function Track(", "\nfunction ").splitlines() if "clear = clear &&" in line)
+        self.assertIn('"inherited"', clear)
+        for kept in ("lanes.map((lane) =>", 'class="lane"', 'group === "epic"'):
+            self.assertIn(kept, js)
+        for kept in (".lane {", ".lane h3 {", ".chip.route", ".mark.inherited"):
+            self.assertIn(kept, css)
+        node = shutil.which("node")
+        if node:
+            p = subprocess.run([node, "--check", str(ROOT / "lib" / "web" / "app.js")], capture_output=True, text=True)
+            self.assertEqual(0, p.returncode, p.stderr)
 
 
 def assistant(mid, inp, out, read=0, write=0, text="ok"):
@@ -1903,6 +1965,38 @@ class QuickLane(Base):
         self.assertEqual("quick", self.meta(run)["lane"])
         self.assertEqual([], self.events(run, "rerouted"))
 
+    def test_quick_timeline_starts_at_build_and_reroute_moves_to_discover(self):
+        run, _ = self.new_quick()
+        r = self.store().run(run)
+        self.assertEqual("build", board.describe(r)["timeline"][0]["column"])
+        r.set_lane("full", ["x"])
+        c = board.describe(self.store().run(run))
+        self.assertEqual("discover", c["timeline"][-1]["column"])
+        self.assertEqual(self.events(run, "rerouted")[-1]["ts"], c["since"])
+
+    def gates(self, run):
+        return {g["key"]: g for g in board.describe(self.store().run(run))["gates"]}
+
+    def test_board_skips_plan_gates_and_shows_checks(self):
+        run, wt = self.new_quick()
+        g = self.gates(run)
+        for key in ("plan_review", "plan_approval"):
+            self.assertEqual("skipped", g[key]["state"], key)
+            self.assertTrue(g[key]["note"].startswith("Quick lane:"), g[key])
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        g = self.gates(run)
+        self.assertEqual(("passed", "pending"), (g["verify"]["state"], g["code"]["state"]))
+        self.code_review(run, self.head(wt))
+        self.assertEqual("passed", self.gates(run)["code"]["state"])
+
+        other, _ = self.new_quick("another quick thing")
+        self.store().run(other).set_lane("full", ["x"])
+        g = self.gates(other)
+        self.assertEqual(("pending", "pending"), (g["plan_review"]["state"], g["plan_approval"]["state"]))
+        self.assertEqual("discovery", self.nxt(other)["stage"])
+
     def head(self, wt):
         return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
 
@@ -2283,6 +2377,22 @@ class FollowUp(Base):
         self.assertEqual(("build", self.REASON), (n["stage"], n["reason"]))
         self.assertEqual(self.store().run(parent).spec_hash(), self.meta(grandchild)["inherited_spec"])
         self.assertEqual(child, self.meta(grandchild)["follow_up"])
+
+    def test_board_shows_inherited_plan_gates(self):
+        parent, _ = self.done_run()
+        run, _ = self.new_follow_up(parent)
+        c = board.describe(self.store().run(run))
+        g = {x["key"]: x for x in c["gates"]}
+        for key in ("plan_review", "plan_approval"):
+            self.assertEqual("inherited", g[key]["state"], key)
+            self.assertIn(parent, g[key]["note"])
+        self.assertEqual("build", self.nxt(run)["stage"])
+        self.assertEqual("build", c["timeline"][0]["column"])
+        self.assertEqual(parent, c["follow_up"])
+        self.f("feedback", run, "plan", stdin="write the log to a file instead")
+        g = {x["key"]: x["state"] for x in board.describe(self.store().run(run))["gates"]}
+        self.assertEqual(("pending", "pending"), (g["plan_review"], g["plan_approval"]))
+        self.assertEqual("spec", self.nxt(run)["stage"])
 
     def test_follow_up_hidden_from_help(self):
         self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
