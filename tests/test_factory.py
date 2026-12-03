@@ -144,7 +144,7 @@ class Pipeline(Base):
         self.assertEqual("awaiting_plan_approval", gate["stage"])
         self.assertIn("block", self.human(f"/factory:approve {run} 00000000"))
         self.human(gate["approval_command"])
-        self.commit(wt, "src/B.java", "class B {}\n")
+        self.commit(wt, "src/b.py", "import subprocess\n")
         self.assertEqual("build", self.nxt(run)["stage"], "commits without a report are not a finished build")
         self.report(run, wt)
         self.assertEqual("verify", self.nxt(run)["stage"])
@@ -173,7 +173,7 @@ class Pipeline(Base):
         self.configure(max_fix_rounds=2)
         run, wt = self.to_build()
         for i in range(2):
-            self.commit(wt, f"src/C{i}.java", "class C {}\n")
+            self.commit(wt, f"src/c{i}.py", "import subprocess\n")
             self.report(run, wt)
             self.f("verify", run)
             self.review_all(run, {"security": BAD})
@@ -364,7 +364,7 @@ class Contracts(Base):
 class Escalation(Base):
     def build_and_reject(self):
         run, wt = self.to_build()
-        self.commit(wt, "src/B.java", "class B {}\n")
+        self.commit(wt, "src/b.py", "import subprocess\n")
         self.report(run, wt)
         self.f("verify", run)
         self.review_all(run, {"security": BAD})
@@ -832,7 +832,7 @@ class Board(Base):
 
     def test_rejected_review_moves_card_back_and_counts_it(self):
         run, wt = self.to_build()
-        self.commit(wt, "src/B.java", "class B {}\n")
+        self.commit(wt, "src/b.py", "import subprocess\n")
         self.report(run, wt)
         self.f("verify", run)
         self.review_all(run, {"security": BAD})
