@@ -1008,6 +1008,13 @@ class Spend(Base):
         r = fl.Store(str(self.repo)).run(run)
         self.assertEqual(r.meta["cancelled"], self.spend(run)["ended"])
 
+    def test_spend_ended_is_merge_time_of_merged_runs(self):
+        run, _ = self.new()
+        r = fl.Store(str(self.repo)).run(run)
+        fl.write_json(r.art / "pr.json", {"url": "https://example.test/pr/1", "number": 1, "sha": r.head(),
+                                          "merged": "2026-12-01T10:00:00Z"})
+        self.assertEqual("2026-12-01T10:00:00Z", self.spend(run)["ended"])
+
 
 class Dashboard(Base):
     @contextlib.contextmanager
