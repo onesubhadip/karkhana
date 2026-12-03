@@ -781,7 +781,13 @@ class Run:
     def acceptance(self) -> list[str]:
         if self.lane == "quick":
             return intake_criteria(self.text("intake.md") or "")
-        return self.data("plan.json", {}).get("acceptance_criteria", [])
+        criteria = list(self.data("plan.json", {}).get("acceptance_criteria", []))
+        if self.inherits_spec():
+            # The parent's criteria still hold, and the follow-up request adds its own. After a
+            # spec revision only the new plan counts: the planner folds the request into it.
+            criteria += [c for c in dict.fromkeys(intake_criteria(self.text("intake.md") or ""))
+                         if c not in criteria]
+        return criteria
 
     def build_key(self):
         """What a build report is bound to: the spec hash, or in the quick lane the intake (written
@@ -1126,8 +1132,13 @@ class Run:
 
         # 1. discovery and the second round of user input, and 2. spec and plan review. The quick
         # lane skips both: its intake is the spec, and a diff over its limits reroutes it to full.
+        # A follow-up skips both while its spec is the one it inherited, already approved and built
+        # in the parent run, unless the human sent that spec back with plan feedback.
         quick = self.lane == "quick"
-        if not quick:
+        spec_hash = self.spec_hash()
+        inherited = self.inherits_spec(spec_hash)
+        skip_plan = quick or (inherited and not self.open_feedback("plan", spec_hash))
+        if not skip_plan:
             if self.text("discovery.md") is None:
                 return agent("discovery", "factory:analyst")
             questions = self.questions()
@@ -1136,7 +1147,6 @@ class Run:
                             why=f"{len(questions)} question(s) from discovery")
 
             # 2. spec and independent plan review
-            spec_hash = self.spec_hash()
             if spec_hash is None:
                 return agent("spec", "factory:planner")
             reviews = self.data("plan-reviews.json", [])
@@ -1171,7 +1181,8 @@ class Run:
             return agent("build", "factory:builder",
                          reason="finish, commit and report" if dirty else
                          "implement the request in the intake (quick lane, no spec)" if quick else
-                         "implement the approved plan")
+                         "apply the follow-up request in the intake on top of the parent run's approved spec"
+                         if inherited else "implement the approved plan")
         notes = self.open_feedback("code", head)
         if notes:
             return agent("build", "factory:builder", reason="address human feedback", human_feedback=notes)
@@ -1292,9 +1303,12 @@ class Run:
             s = status.get(c)
             lines.append(f"- [{'x' if s and s['status'] == 'met' else ' '}] {c}" + (f" ({s['evidence']})" if s else ""))
         stat = self.diffstat()
+        spec_hash = self.spec_hash()
         lines += ["", f"## Factory evidence (commit `{head[:12]}`)", f"- Run: `{self.id}`",
                   f"- Spec: none, quick lane; the intake is the spec (`{self.build_key()[7:15]}`)"
-                  if self.lane == "quick" else f"- Spec: `{self.spec_hash()[:8]}`",
+                  if self.lane == "quick" else
+                  f"- Spec: `{spec_hash[:8]}`, inherited from run `{self.follow_up}`"
+                  if self.inherits_spec(spec_hash) else f"- Spec: `{spec_hash[:8]}`",
                   f"- Size: {stat['files']} files, +{stat['added']} / -{stat['removed']} in {stat['commits']} commits"]
         for a in self.data("approvals.json", []):
             lines.append(f"- Human approval: {a['stage']} at {a['ts']}")

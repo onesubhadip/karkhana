@@ -2049,6 +2049,8 @@ class QuickLane(Base):
 
 class FollowUp(Base):
     """A follow-up run starts with a finished run's approved spec and skips the plan gates."""
+    REASON = "apply the follow-up request in the intake on top of the parent run's approved spec"
+    CRITERIA = ["it works", "greetings are logged"]
 
     def store(self):
         return fl.Store(str(self.repo))
@@ -2173,6 +2175,114 @@ class FollowUp(Base):
                     self.assertIn(w, p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
                 self.assertEqual(before, self.footprint())
+
+    def review_with_criteria(self, run):
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"], n)
+        for a in n["agents"]:
+            r = a.split(":")[1].split("-")[0]
+            self.f("review", run, r, n["sha"], stdin=json.dumps(verdict_for(r, OK, len(n["acceptance_criteria"]))))
+
+    def finish(self, run, wt):
+        """Drive a run that is at build through verify, reviews, PR and merge to done."""
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_with_criteria(run)
+        self.f("pr", run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_merge", gate["stage"], gate)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+
+    def test_follow_up_starts_at_build(self):
+        parent, _ = self.done_run()
+        run, _ = self.new_follow_up(parent)
+        n = self.nxt(run)
+        self.assertEqual(("build", "factory:builder", self.REASON), (n["stage"], n["agent"], n["reason"]))
+
+    def test_follow_up_with_tracker_starts_at_ticket(self):
+        parent, _ = self.done_run()
+        self.configure(tracker={"provider": "command", "command": {"create": ["echo", "PRICE-9 https://t.example/9"]}})
+        run, _ = self.new_follow_up(parent)
+        n = self.nxt(run)
+        self.assertEqual(("ticket", f"factory ticket {run}"), (n["stage"], n["command"]))
+        self.assertEqual("PRICE-9", json.loads(self.f("ticket", run).stdout)["key"])
+        body = (self.run_dir(run) / "artifacts" / "ticket-body.md").read_text()
+        for c in self.CRITERIA:
+            self.assertIn(f"- {c}", body)
+        n = self.nxt(run)
+        self.assertEqual(("build", self.REASON), (n["stage"], n["reason"]))
+
+    def test_follow_up_still_needs_verify_reviews_and_merge_gate(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.assertNotEqual(0, self.f("pr", run, ok=False).returncode)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"], n)
+        self.assertIn("factory:code-reviewer", n["agents"])
+        self.assertEqual(self.CRITERIA, n["acceptance_criteria"])
+        p = self.f("review", run, "code", n["sha"], stdin=json.dumps(verdict_for("code", OK, 1)), ok=False)
+        self.assertNotEqual(0, p.returncode)
+        self.assertIn("one entry per acceptance criterion (2)", p.stderr)
+        self.review_with_criteria(run)
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.f("pr", run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_merge", gate["stage"])
+        body = self.f("show", run, "pr-body").stdout
+        self.assertIn(f"inherited from run `{parent}`", body)
+        for c in self.CRITERIA:
+            self.assertIn(f"- [x] {c}", body)
+        self.assertNotIn("Human approval", body)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+
+    def test_follow_up_plan_feedback_needs_review_and_approval(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.f("feedback", run, "plan", stdin="write the log to a file instead")
+        n = self.nxt(run)
+        self.assertEqual(("spec", "factory:planner", True), (n["stage"], n["agent"], n["revise"]))
+        self.assertEqual(["write the log to a file instead"], n["human_feedback"])
+        plan = {"touched_paths": ["src/"], "acceptance_criteria": ["greetings go to a file"]}
+        self.spec(run, wt, SPEC + "log to a file\n", plan)
+        self.assertEqual("plan_review", self.nxt(run)["stage"])
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_plan_approval", gate["stage"])
+        self.human(gate["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        self.assertEqual(["greetings go to a file"], self.store().run(run).acceptance())
+
+    def test_follow_up_plan_feedback_after_build_started(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("feedback", run, "plan", stdin="write the log to a file instead")
+        n = self.nxt(run)
+        self.assertEqual(("spec", "factory:planner", True), (n["stage"], n["agent"], n["revise"]))
+
+    def test_follow_up_of_follow_up(self):
+        parent, _ = self.done_run()
+        child, wt = self.new_follow_up(parent, title="child")
+        self.finish(child, wt)
+        arts = self.run_dir(child) / "artifacts"
+        self.assertFalse((arts / "plan-reviews.json").exists())
+        stages = [a["stage"] for a in json.loads((arts / "approvals.json").read_text())]
+        self.assertEqual(["awaiting_merge"], stages)
+        grandchild, _ = self.new_follow_up(child, title="grandchild")
+        n = self.nxt(grandchild)
+        self.assertEqual(("build", self.REASON), (n["stage"], n["reason"]))
+        self.assertEqual(self.store().run(parent).spec_hash(), self.meta(grandchild)["inherited_spec"])
+        self.assertEqual(child, self.meta(grandchild)["follow_up"])
 
     def test_follow_up_hidden_from_help(self):
         self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
