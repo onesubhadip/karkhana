@@ -175,14 +175,19 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def git(args, cwd=None, check=True) -> str:
+def git(args, cwd=None, check=True, raw=False) -> str:
+    """Stdout of git, stripped. With `raw` it is exactly what git wrote, decoded as UTF-8 but with
+    no universal-newline translation (a lone CR stays a CR) and no strip."""
     # Optional locks off: the dashboard polls `git status` while agents are committing.
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace",
+    text = {} if raw else {"text": True, "encoding": "utf-8", "errors": "replace"}
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, **text,
                        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    out, err = p.stdout, p.stderr
+    if raw:
+        out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
     if check and p.returncode != 0:
-        raise FactoryError(f"git {' '.join(args)} failed: {p.stderr.strip()}")
-    return p.stdout.strip()
+        raise FactoryError(f"git {' '.join(args)} failed: {err.strip()}")
+    return out if raw else out.strip()
 
 
 def repo_paths(cwd=None):
@@ -776,13 +781,18 @@ class Run:
         # out of a security path still matches its old path; only added lines are scanned.
         sec_cfg, span = self.store.config()["routing"]["security_review"], f"{self.meta['base_sha']}..HEAD"
         security = []
-        sec_added = added_lines(git(["diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", span], self.wt))
+        # --text and --no-textconv: a binary or -diff attribute (even one the change adds in
+        # .gitattributes) or a textconv driver cannot hide content. raw: a lone CR is not a line break.
+        sec_added = added_lines(git(["diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--text",
+                                     "--no-textconv", span], self.wt, raw=True))
         sec_hits = [p for p in sec_cfg["content_signals"] if re.search(p, sec_added)]
         if sec_hits:
             security.append("added lines match security signals: " + ", ".join(sec_hits[:4]))
-        sec_paths = [p for p in git(["diff", "--name-only", "-z", "--no-renames", span], self.wt).split("\0") if p]
+        sec_paths = [p for p in git(["diff", "--name-only", "-z", "--no-renames", span], self.wt, raw=True).split("\0")
+                     if p]
         for f in sec_paths:
-            if any(path_matches(f, g) for g in sec_cfg["path_globs"]):
+            # Case-insensitive, as on macOS and Windows checkouts: .CLAUDE/ is written into .claude/.
+            if any(path_matches(f.lower(), g.lower()) for g in sec_cfg["path_globs"]):
                 security.append(f"security path changed: {f}")
         required = ["code"] + (["security"] if security else []) + (["jvm"] if reasons else [])
         return {"required": required, "jvm_reasons": reasons[:6], "security_reasons": security[:6],
@@ -1323,9 +1333,10 @@ def added_lines(diff: str) -> str:
 
     Only `+` lines inside a hunk count: `diff --git` ends a hunk and `@@` starts one, so a
     `+++ b/path` header is never content, while an added line whose text starts with `++` is.
+    Lines split on "\n" only: a CR, form feed or Unicode line break inside a line stays part of it.
     """
     out, in_hunk = [], False
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("diff --git"):
             in_hunk = False
         elif line.startswith("@@"):

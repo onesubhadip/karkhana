@@ -1341,6 +1341,13 @@ class Routing(Base):
                 "+second file\n")
         self.assertEqual("kept = 1\n+ subprocess\n++ os.system(cmd)\nsecond file", fl.added_lines(diff))
         self.assertEqual("", fl.added_lines(""))
+        # Only "\n" ends a diff line: a lone CR, form feed or Unicode line break stays inside it.
+        odd = ("diff --git a/z b/z\n"
+               "@@ -0,0 +1,2 @@\n"
+               "+x = 1\rimport subprocess\rsubprocess.run(c)\r\n"
+               "+import os;\x0cos.system(c)\x0b\x1c\x85  tail\n")
+        self.assertEqual("x = 1\rimport subprocess\rsubprocess.run(c)\r\n"
+                         "import os;\x0cos.system(c)\x0b\x1c\x85  tail", fl.added_lines(odd))
 
     def test_quick_lane_eligible_small_change(self):
         run, wt = self.new()
@@ -1501,6 +1508,35 @@ class Routing(Base):
         t = self.triage(run)
         self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
 
+    def test_security_path_match_ignores_case(self):
+        run, wt = self.new("case")
+        self.commit(wt, ".CLAUDE/settings.json", "{}\n")
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"], t)
+        self.assertEqual(["security path changed: .CLAUDE/settings.json"], t["security_reasons"])
+
+    def test_security_content_cannot_be_hidden(self):
+        """Line breaks git does not split on, binary attributes and textconv drivers do not hide added lines."""
+        sh(["git", "config", "diff.hide.textconv", "sed -e d"], self.repo)
+        cases = [
+            ("lone CR", [("src/b.py", b'x = 1\rimport subprocess\rsubprocess.run(["echo", "hi"])\r')]),
+            ("form feed", [("src/b.py", b'import os;\x0cos.system("echo ff")\n')]),
+            ("-diff attribute", [(".gitattributes", b"* -diff\n"), ("src/b.py", b"import subprocess\n")]),
+            ("binary attribute", [(".gitattributes", b"*.py binary\n"), ("src/b.py", b"import subprocess\n")]),
+            ("textconv driver", [(".gitattributes", b"*.py diff=hide\n"), ("src/b.py", b"import subprocess\n")]),
+        ]
+        for name, files in cases:
+            with self.subTest(name):
+                run, wt = self.new(name)
+                for path, body in files:
+                    (wt / path).parent.mkdir(parents=True, exist_ok=True)
+                    (wt / path).write_bytes(body)
+                sh(["git", "add", "-A"], wt)
+                sh(["git", "commit", "-qm", name], wt)
+                t = self.triage(run)
+                self.assertEqual(["code", "security"], t["required"], t)
+                self.assertTrue(t["security_reasons"][0].startswith("added lines match security signals: "), t)
+
     def test_security_ignores_deleted_lines(self):
         self.main_commit("src/old.py", "import subprocess\n")
         run, wt = self.new()
@@ -1544,6 +1580,20 @@ class Routing(Base):
                       "no added lines match subprocess, file or network I/O, hook or input-parsing signals)", body)
         self.assertIn("- jvm review: skipped, no performance signals in the diff", body)
         self.assertFalse(any("security review: **" in line for line in body), body)
+
+    def test_pr_body_shows_unrequired_security_review_instead_of_skipped(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual(["factory:code-reviewer"], n["agents"])
+        self.f("review", run, "security", n["sha"], stdin=json.dumps(verdict_for("security", OK)))
+        self.review_all(run)
+        self.f("pr", run)
+        body = self.f("show", run, "pr-body").stdout
+        self.assertIn("security review: **approve**", body)
+        self.assertNotIn("security review: skipped", body)
 
     def test_summary_exposes_lane_and_quick_lane(self):
         run, wt = self.new()
