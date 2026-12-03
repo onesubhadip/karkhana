@@ -2595,6 +2595,28 @@ class FollowUp(Base):
             self.assertEqual(reasons, self.meta(marked)["plan_required"], kind)
         self.assertEqual(1, len(self.events(marked, "plan_required")))
 
+    def test_board_oversized_follow_up(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        self.assertEqual("spec", self.nxt(run)["stage"])
+        r = self.store().run(run)
+        c = board.describe(r)
+        g = {x["key"]: x for x in c["gates"]}
+        for key in ("plan_review", "plan_approval"):
+            self.assertNotEqual("inherited", g[key]["state"], key)
+            self.assertNotIn("Inherited", g[key]["note"], key)
+        self.assertEqual(("pending", "pending"), (g["plan_review"]["state"], g["plan_approval"]["state"]))
+        texts = [x["text"] for x in board.feed(r)]
+        self.assertTrue(any("Follow-up too large to skip the plan gates" in t
+                            and "61 changed lines, over the limit of 60" in t for t in texts), texts)
+        self.assertEqual("plan", c["timeline"][-1]["column"])
+        # The plan column starts at the event itself, not when the board happened to look.
+        events = [{"ts": "2026-12-01T10:00:00Z", "kind": "created", "detail": ""},
+                  {"ts": "2026-12-01T10:05:00Z", "kind": "plan_required", "detail": "61 changed lines"}]
+        self.assertEqual([("build", "2026-12-01T10:00:00Z"), ("plan", "2026-12-01T10:05:00Z")],
+                         [(x["column"], x["start"]) for x in board.timeline(r, events, "plan", False)])
+
     def test_follow_up_hidden_from_help(self):
         self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
         parent, _ = self.done_run()

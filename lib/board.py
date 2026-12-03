@@ -21,7 +21,7 @@ COLUMN = {
     "done": "done", "cancelled": "done",
 }
 MILESTONES = {"created", "submitted", "plan_review", "approved", "verify", "review", "pr", "feedback",
-              "merged", "ticket", "rerouted"}
+              "merged", "ticket", "rerouted", "plan_required"}
 ROLE = {"code": "Code", "security": "Security", "jvm": "JVM"}
 GATE_NAMES = {"awaiting_plan_approval": "the plan", "plan_stuck": "the plan, overriding the reviewer",
               "fix_stuck": "more fix rounds", "awaiting_merge": "the merge", "stalled": "another attempt",
@@ -107,6 +107,9 @@ def sentence(event: dict) -> tuple[str, str] | None:
         if moved:
             return "info", f"Moved to the {moved[1]} lane" + (f": {moved[2][:200]}" if moved[2] else "")
         return "info", f"Lane changed: {detail[:200]}" if detail else "Lane changed"
+    if kind == "plan_required":
+        return "info", (f"Follow-up too large to skip the plan gates ({detail[:200]}); "
+                        "sent to the planner, plan review and your approval")
     return None
 
 
@@ -164,6 +167,8 @@ def timeline(run: fl.Run, events: list[dict], column: str, questions: bool) -> l
         elif k == "agent_started" and d == "factory:builder":
             enter("build", ts)
         elif k == "agent_started" and d == "factory:planner":
+            enter("plan", ts)
+        elif k == "plan_required":
             enter("plan", ts)
         elif k == "verify":
             enter("review" if d.startswith("passed") else "build", ts)
@@ -313,9 +318,9 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
                  None) if spec else None
     reviews = [v for v in run.data("plan-reviews.json", []) if v["spec_hash"] == spec]
     last = reviews[-1] if reviews else None
-    # The same inputs as skip_plan in Run.next(), so the board skips exactly the gates next() skips.
+    # The same predicate as skip_plan in Run.next(), so the board skips exactly the gates next() skips.
     quick = run.lane == "quick"
-    inherited = not quick and run.inherits_spec(spec) and not run.open_feedback("plan", spec)
+    inherited = not quick and run.plan_inherited(spec)
     # Bound like next(): to the intake in the quick lane, to the spec otherwise.
     key = run.build_key()
     build = run.data("build.json") or {}
