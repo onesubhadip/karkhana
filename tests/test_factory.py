@@ -1819,6 +1819,89 @@ class QuickLane(Base):
         self.assertEqual("quick", self.meta(run)["lane"])
         self.assertEqual("full", self.meta(self.new()[0])["lane"])
 
+    def build_json(self, run):
+        return json.loads((self.run_dir(run) / "artifacts" / "build.json").read_text())
+
+    def code_review(self, run, sha, verdict=OK):
+        return self.f("review", run, "code", sha, stdin=json.dumps(verdict_for("code", verdict, len(QUICK_CRITERIA))))
+
+    def test_quick_build_json_binds_to_intake(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        first = self.build_json(run)
+        self.assertTrue(first["key"].startswith("intake-"), first)
+        self.assertIsNone(first["spec_hash"])
+        self.commit(wt, "src/greet.txt", "hello there\n")
+        self.report(run, wt)
+        second = self.build_json(run)
+        self.assertEqual(first["key"], second["key"])
+        self.assertNotEqual(first["sha"], second["sha"])
+        self.assertEqual(first["key"], self.store().run(run).build_key())
+
+    def test_full_run_build_json_keeps_spec_hash(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        b = self.build_json(run)
+        spec_hash = self.store().run(run).spec_hash()
+        self.assertEqual((spec_hash, spec_hash), (b["key"], b["spec_hash"]))
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        del b["key"]
+        fl.write_json(self.run_dir(run) / "artifacts" / "build.json", b)
+        self.assertEqual("verify", self.nxt(run)["stage"], "a build.json from before the key still counts")
+
+    def test_quick_run_starts_at_build(self):
+        run, _ = self.new_quick()
+        n = self.nxt(run)
+        self.assertEqual(("build", "factory:builder", "implement the request in the intake (quick lane, no spec)"),
+                         (n["stage"], n["agent"], n["reason"]))
+
+    def test_quick_run_with_tracker_starts_at_ticket(self):
+        self.configure(tracker={"provider": "command", "command": {"create": ["echo", "PRICE-9 https://t.example/9"]}})
+        run, _ = self.new_quick()
+        n = self.nxt(run)
+        self.assertEqual(("ticket", f"factory ticket {run}"), (n["stage"], n["command"]))
+        self.assertEqual("PRICE-9", json.loads(self.f("ticket", run).stdout)["key"])
+        body = (self.run_dir(run) / "artifacts" / "ticket-body.md").read_text()
+        for c in QUICK_CRITERIA:
+            self.assertIn(f"- {c}", body)
+        self.assertEqual("build", self.nxt(run)["stage"])
+
+    def test_quick_happy_path(self):
+        run, wt = self.new_quick()
+        stages = []
+
+        def step():
+            n = self.nxt(run)
+            stages.append(n["stage"])
+            return n
+
+        self.assertEqual("build", step()["stage"])
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.assertEqual("build", step()["stage"], "commits without a report are not a finished build")
+        self.report(run, wt)
+        self.assertEqual("verify", step()["stage"])
+        self.f("verify", run)
+        n = step()
+        self.assertEqual(("review", ["factory:code-reviewer"]), (n["stage"], n["agents"]))
+        self.assertEqual(QUICK_CRITERIA, n["acceptance_criteria"])
+        self.assertEqual([], n["triage"]["outside_plan"])
+        self.code_review(run, n["sha"])
+        self.assertEqual("pr", step()["stage"])
+        self.f("pr", run)
+        gate = step()
+        self.assertEqual("awaiting_merge", gate["stage"])
+        self.assertEqual([], [s for s in stages if s in self.PLAN_STAGES], stages)
+        body = self.f("show", run, "pr-body").stdout
+        for c in QUICK_CRITERIA:
+            self.assertIn(f"- [x] {c}", body)
+        self.assertIn("quick lane", body)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual([], self.events(run, "rerouted"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
