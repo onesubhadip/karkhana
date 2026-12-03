@@ -219,7 +219,8 @@ def main(argv) -> int:
                 launch(run, True)
         elif a.cmd == "next":
             # The only caller of next() that may change the lane: a quick run whose head breaks a
-            # limit moves to the full lane before its next step is decided. next() itself stays a read.
+            # limit moves to the full lane, and a follow-up whose head breaks one is marked to go
+            # through the plan gates, before its next step is decided. next() itself stays a read.
             run = store.run(a.run)
             run.reroute()
             out(run.next())
