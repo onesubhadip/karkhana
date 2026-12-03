@@ -715,6 +715,92 @@ class MergeGate(Base):
         self.assertIn("gave no merge time", self.last_event(run, "merged")["detail"])
         self.assertEqual(1, len(self.host_calls()))
 
+    def test_open_pr_blocks_merge_approval(self):
+        run, _ = self.to_merge()
+        self.fake_host("checking\nOPEN")
+        gate = self.nxt(run)
+        self.assertIn("Approval is refused until the host reports the PR as MERGED", gate["why"])
+        art = self.run_obj(run).art
+        before = [(art / n).read_bytes() for n in ("approvals.json", "pr.json")]
+        out = self.human(gate["approval_command"])
+        self.assertIn("block", out)
+        self.assertIn("OPEN", out)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        self.assertEqual(before, [(art / n).read_bytes() for n in ("approvals.json", "pr.json")])
+        self.assertEqual(1, len(self.host_calls()))
+
+    def test_merged_pr_approval_records_host_time(self):
+        run, _ = self.to_merge()
+        self.fake_host("MERGED 2026-12-01T10:00:00Z")
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        r = self.run_obj(run)
+        self.assertEqual("2026-12-01T10:00:00Z", r.data("pr.json")["merged"])
+        self.assertEqual("awaiting_merge", r.data("approvals.json")[-1]["stage"])
+        self.assertEqual(1, len(self.host_calls()))
+        kinds = [e["kind"] for e in r.events()]
+        self.assertLess(len(kinds) - 1 - kinds[::-1].index("approved"), len(kinds) - 1 - kinds[::-1].index("merged"))
+        self.assertTrue(self.last_event(run, "approved")["detail"].startswith("awaiting_merge by human via "))
+        self.assertIn("merged at 2026-12-01T10:00:00Z", self.last_event(run, "merged")["detail"])
+
+    def test_github_provider_asks_gh_once(self):
+        d = Path(self.tmp.name)
+        sh(["git", "init", "-q", "--bare", str(d / "origin.git")], d)
+        sh(["git", "remote", "add", "origin", str(d / "origin.git")], self.repo)
+        (d / "bin").mkdir()
+        gh = d / "bin" / "gh"
+        gh.write_text(f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+                      f"d = Path({str(d)!r})\n"
+                      "with open(d / 'gh.log', 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                      "if sys.argv[1:3] == ['pr', 'create']:\n    print('https://github.example/o/r/pull/1')\n"
+                      "elif sys.argv[1:3] == ['pr', 'view']:\n    print((d / 'state').read_text())\n")
+        gh.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(d / "bin") + os.pathsep + old_path
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        self.configure(pr={"provider": "github"})
+
+        def views():
+            calls = [json.loads(line) for line in (d / "gh.log").read_text().splitlines()]
+            return [c for c in calls if c[:2] == ["pr", "view"]]
+
+        run, _ = self.to_merge()
+        self.assertIn("refused until the host reports the PR as MERGED", self.nxt(run)["why"])
+        branch = self.run_obj(run).meta["branch"]
+        (d / "state").write_text(json.dumps({"state": "OPEN", "mergedAt": None}, indent=2))
+        out = self.human(self.nxt(run)["approval_command"])
+        self.assertIn("block", out)
+        self.assertIn("OPEN", out)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        self.assertEqual(1, len(views()))
+        (d / "state").write_text('{"state":"MERGED","mergedAt":"2026-12-01T15:30:00+05:30"}')
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual("2026-12-01T10:00:00Z", self.run_obj(run).data("pr.json")["merged"])
+        self.assertEqual([["pr", "view", branch, "--json", "state,mergedAt"]] * 2, views())
+
+    def test_no_host_approval_confirms_merge(self):
+        run, _ = self.to_merge()
+        gate = self.nxt(run)
+        self.assertIn("your approval is the record of the merge", gate["why"])
+
+        self.configure(pr={"provider": "none", "status_command": ["echo", "{oops}"]})
+        with self.assertRaises(fl.FactoryError) as e:
+            self.run_obj(run).merge_state()
+        self.assertIn("pr.status_command", str(e.exception))
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"], "a bad template never breaks factory next")
+        self.assertIn("pr.status_command", self.human(gate["approval_command"]))
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+
+        for pr in ({"provider": "manual"}, {"provider": "none"},
+                   {"provider": "command", "command": ["echo", "https://pr.example/1"]}):
+            self.configure(pr=pr)
+            self.assertIsNone(self.run_obj(run).merge_state(), pr)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertRegex(self.run_obj(run).data("pr.json")["merged"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn("no PR host to ask", self.last_event(run, "merged")["detail"])
+
 
 class Board(Base):
     def card(self, run):

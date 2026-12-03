@@ -819,8 +819,13 @@ class Run:
         if notes:
             return agent("build", "factory:builder", reason="address human feedback", human_feedback=notes)
         if pr and pr["sha"] == head:
-            return gate("awaiting_merge", head, "PR is open; review and merge it yourself, then run "
-                        "`factory sync` or the approval command", pr=pr)
+            if self._has_merge_host(cfg["pr"]):
+                why = ("PR is open; review and merge it on the PR host yourself, then approve or run "
+                       "`factory sync`. Approval is refused until the host reports the PR as MERGED")
+            else:
+                why = ("PR is open; review and merge it yourself, then approve. No PR host is configured "
+                       "to ask (set pr.status_command), so your approval is the record of the merge")
+            return gate("awaiting_merge", head, why, pr=pr)
 
         # 5. deterministic verification, then the review panel
         rec = self.verification(head)
@@ -874,6 +879,17 @@ class Run:
         ])
 
     def approve(self, key: str, via: str):
+        # The merge gate asks the PR host first, outside the lock: the host may take up to the
+        # 2-minute provider timeout, and other writers give up on the lock after 30s.
+        host, checked = None, None
+        n = self.next()
+        if n["stage"] == "awaiting_merge" and len(key) == 8 and n["gate_key"].startswith(key):
+            host = self.merge_state()
+            if host is not None and host["state"] != "MERGED":
+                raise FactoryError(f"the PR host reports {host['state']}, not MERGED; merge the PR first, then "
+                                   "approve again or run `factory sync` (cancel the run if it will not be merged)")
+            checked = n["gate_key"]
+        merged = None
         with self.locked():
             n = self.next()
             if not n.get("approval_command"):
@@ -881,17 +897,17 @@ class Run:
             stage, full = n["stage"], n["gate_key"]
             if len(key) != 8 or not full.startswith(key):
                 raise FactoryError(f"stale or wrong code; current command is: {n['approval_command']}")
-            merged = False
             if stage == "awaiting_merge":
-                pr = self.data("pr.json")
-                pr["merged"] = now()
-                write_json(self.art / "pr.json", pr)
-                merged = True
+                if checked != full:
+                    raise FactoryError("the run reached the merge gate while you were approving; "
+                                       "run the approval again")
+                merged = self._record_merge(host)
             approvals = self.data("approvals.json", [])
             approvals.append({"stage": stage, "key": full, "via": via, "ts": now(), "at": time.time()})
             write_json(self.art / "approvals.json", approvals)
         self.event("approved", f"{stage} by human via {via}")
-        if merged:
+        if merged is not None:
+            self.event("merged", merged)
             import tracker
             tracker.on_merged(self)
         return stage
