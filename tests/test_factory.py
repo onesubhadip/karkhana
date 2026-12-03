@@ -3157,6 +3157,82 @@ class ExclusivePaths(Throughput):
         self.assertIn("epic.hold_on_overlap", self.f("doctor", "--offline", ok=False).stdout)
 
 
+def chrome() -> str | None:
+    """A Chrome or Chromium binary for the browser smoke tests, or None (those tests are skipped)."""
+    for c in (os.environ.get("CHROME"), "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+              shutil.which("google-chrome"), shutil.which("chromium"), shutil.which("chromium-browser")):
+        if c and Path(c).exists():
+            return c
+    return None
+
+
+class BoardInBrowser(Throughput):
+    """The board really renders: a snapshot replayed in headless Chrome must produce every card.
+    Static checks cannot see a component that throws while rendering and blanks the page."""
+
+    def dom(self, page: str, budget=4000) -> str:
+        exe = chrome()
+        if not exe:
+            self.skipTest("no Chrome or Chromium; set CHROME to run the browser smoke tests")
+        path = Path(self.tmp.name) / "page.html"
+        path.write_text(page)
+        p = subprocess.run([exe, "--headless=new", "--disable-gpu", "--no-first-run",
+                            f"--user-data-dir={Path(self.tmp.name) / 'chrome'}", f"--virtual-time-budget={budget}",
+                            "--dump-dom", path.as_uri()], capture_output=True, text=True, timeout=120)
+        return p.stdout
+
+    def replay(self, snap) -> str:
+        web = ROOT / "lib" / "web"
+        data = json.dumps({"frames": [{"snap": snap, "hold": 60000}], "artifacts": {}}).replace("</", "<\\/")
+        scripts = [(web / "vendor" / "preact-htm.js").read_text(), f"window.FACTORY_REPLAY={data};",
+                   (web / "review.js").read_text(), (web / "app.js").read_text()]
+        return ('<!doctype html><html><head><meta charset="utf-8"><style>' + (web / "app.css").read_text()
+                + '</style></head><body><div id="app"></div>'
+                + "".join(f"<script>{x}</script>" for x in scripts) + "</body></html>")
+
+    def test_floor_renders_every_card_with_epics_and_conflicts(self):
+        self.configure(epic={"max_active": 2, "exclusive_paths": ["VERSION"], "hold_on_overlap": False})
+        items = [{"key": k, "title": f"item {k}", "description": "d", "depends_on": deps, "touches": t,
+                  "acceptance_criteria": ["ok"]}
+                 for k, deps, t in (("a", [], ["VERSION", "a/"]), ("b", [], ["b/"]), ("c", ["a"], ["c/"]),
+                                    ("d", [], ["VERSION"]), ("e", [], ["e/"]))]
+        e = json.loads(self.f("epic", "new", "--title", "big", stdin="epic").stdout)["epic"]
+        self.f("epic", "plan", e, stdin=json.dumps({"items": items}))
+        self.human(json.loads(self.f("epic", "show", e).stdout)["approval_command"])
+        self.f("epic", "dispatch", e)
+        e2 = json.loads(self.f("epic", "new", "--title", "unapproved", stdin="epic").stdout)["epic"]
+        self.f("epic", "plan", e2, stdin=json.dumps({"items": items[:1]}))
+        x, wx = self.new("first")
+        y, wy = self.new("second")
+        self.commit(wx, "src/A.java", "class A { int x; }\n")
+        self.commit(wy, "src/A.java", "class A { int y; }\n")
+        self.f("conflicts")
+        sys.path.insert(0, str(ROOT / "lib"))
+        import dashboard
+        snap = dashboard.Snapshots([self.store()]).take()
+        states = sorted(i["state"] for i in json.loads(self.f("epic", "show", e).stdout)["items"])
+        self.assertEqual(["active", "active", "held", "ready", "waiting"], states)
+        dom = self.dom(self.replay(snap))
+        dom = dom[dom.index('<div id="app">'):dom.index("<script>")]      # what rendered, not the inlined code
+        # 2 active items and 2 runs, 3 backlog items, and the unapproved epic's plan card plus its item.
+        self.assertEqual(9, len(re.findall(r'<article class="card ', dom)), dom[-3000:])
+        self.assertIn("Conflicts with", dom)
+        self.assertIn("both change VERSION", dom)
+        self.assertNotIn("Reading the factories", dom)
+
+    def test_exported_plan_review_page_renders(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        out = Path(self.tmp.name) / "review.html"
+        self.f("show", run, "spec", "--html", "--out", str(out))
+        dom = self.dom(out.read_text())
+        dom = dom[dom.index('<div id="app">'):dom.index("<script>")]
+        self.assertIn("plan-review", dom)
+        self.assertIn(self.nxt(run)["approval_command"], dom)
+
+
 class Remote(Throughput):
     """A bare origin, so runs start from origin/main and the base can move under them."""
 
