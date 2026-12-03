@@ -62,12 +62,25 @@ def parser():
     for name in ("next", "verify", "pr", "triage", "ticket", "clean"):
         x = s.add_parser(name)
         x.add_argument("run")
+    rf = s.add_parser("refresh", help="merge origin/<base> into a run's branch when `factory next` says so")
+    rf.add_argument("run")
+    s.add_parser("conflicts", help="predict conflicts between active runs' branches (git merge-tree)")
+    ap = s.add_parser("autopilot", help="start ready epic items and resume runs that have no live session")
+    ap.add_argument("--epic", help="only this epic (it still needs `factory epic autopilot <epic> on`)")
+    ap.add_argument("--interval", type=int, help="seconds between ticks (default: autopilot.interval_seconds)")
+    ap.add_argument("--detach", action="store_true", help="run in the background")
+    ap.add_argument("--once", action="store_true", help="one tick, then exit")
+    ap.add_argument("--stop", action="store_true", help="stop the running autopilot")
+    ap.add_argument("--status", action="store_true", help="show the autopilot's last tick")
     c = s.add_parser("cancel")
     c.add_argument("run")
     c.add_argument("--reason", default="")
     w = s.add_parser("show")
     w.add_argument("run")
     w.add_argument("what", choices=SHOW)
+    w.add_argument("--html", action="store_true",
+                   help="spec only: write a self-contained HTML plan review page and print its path")
+    w.add_argument("--out", help="with --html: where to write it (default: next to the run's records)")
     u = s.add_parser("submit")
     u.add_argument("run")
     u.add_argument("kind", choices=["discovery", "answers", "spec", "build-report", "pr-summary"])
@@ -106,6 +119,9 @@ def parser():
     dp.add_argument("epic")
     dp.add_argument("--limit", type=int)
     dp.add_argument("--launch", action="store_true")
+    au = es.add_parser("autopilot", help="let `factory autopilot` start and resume this epic's runs")
+    au.add_argument("epic")
+    au.add_argument("state", choices=["on", "off"])
     b = s.add_parser("dashboard")
     b.add_argument("--port", type=int, default=8787)
     b.add_argument("--repo", action="append", help="repository path (repeatable); default: current")
@@ -151,8 +167,13 @@ def doctor(store: fl.Store, offline: bool) -> int:
     except fl.FactoryError as e:
         report("fail", str(e))
         return 1
+    shown = [e["cmd"] + (f" (when {', '.join(e['paths'])} change)" if e["paths"] else "") for e in fl.verify_entries(cfg)]
     report("ok" if cfg["verify"] else "fail",
-           f"verify: {', '.join(cfg['verify'])}" if cfg["verify"] else "verify commands are not set")
+           f"verify: {'; '.join(shown)}" if cfg["verify"] else "verify commands are not set")
+    if fl.git_supports_merge_tree():
+        report("ok", "git supports merge-tree --write-tree: conflicts are predicted and refreshes checked")
+    else:
+        report("warn", "git is older than 2.38: conflicts between runs are not predicted; upgrade git")
     base = cfg["base_branch"]
     if fl.git(["rev-parse", "--verify", "--quiet", base], store.main, check=False) or \
             fl.git(["rev-parse", "--verify", "--quiet", f"origin/{base}"], store.main, check=False):
@@ -244,6 +265,14 @@ def main(argv) -> int:
             print(f"cancelled {a.run}")
         elif a.cmd == "show":
             run = store.run(a.run)
+            if a.html:
+                if a.what != "spec":
+                    raise fl.FactoryError("--html works with spec only")
+                import board
+                path = Path(a.out).resolve() if a.out else run.dir / "review.html"
+                fl.write_text(path, board.review_html(run))
+                print(path)
+                return 0
             if a.what in ("intake", "discovery", "answers", "spec", "build-report", "pr-body"):
                 print(run.text(f"{a.what}.md") or "(none)")
             elif a.what == "plan":
@@ -273,6 +302,31 @@ def main(argv) -> int:
             return 0 if rec["passed"] else 1
         elif a.cmd == "pr":
             out(store.run(a.run).open_pr())
+        elif a.cmd == "refresh":
+            rec = store.run(a.run).refresh()
+            out(rec)
+            if rec["state"] == "conflict":
+                print("conflicts left for the builder: run `factory next " + a.run + "`", file=sys.stderr)
+        elif a.cmd == "conflicts":
+            out(fl.predict_conflicts(store))
+        elif a.cmd == "autopilot":
+            import autopilot
+            if a.stop:
+                return autopilot.stop(store)
+            if a.status:
+                out(autopilot.status(store) or {"running": False})
+                return 0
+            if a.detach:
+                return autopilot.detach(store, a.epic, a.interval)
+            pilot = autopilot.Autopilot(store, a.epic, a.interval)
+            if a.once:
+                pilot.claim()
+                try:
+                    out(pilot.tick())
+                finally:
+                    pilot.write(stopped=fl.now())
+                return 0
+            pilot.forever()
         elif a.cmd == "feedback":
             store.run(a.run).feedback(a.target, read_input(a.file).strip())
             print("feedback recorded")
@@ -302,7 +356,13 @@ def main(argv) -> int:
                 print(f"{r.id:36} {ticket:12} {n['stage']:24}{flag}")
             for e in fl.Epic.all(store):
                 s = e.summary()
-                print(f"{e.id:36} {s['merged']}/{s['total']} merged" + (f"  <- approve: {s['approval_command']}" if s["approval_command"] else ""))
+                print(f"{e.id:36} {s['merged']}/{s['total']} merged" + ("  autopilot" if s["autopilot"] else "")
+                      + (f"  <- approve: {s['approval_command']}" if s["approval_command"] else ""))
+            import autopilot
+            cur = autopilot.status(store)
+            if cur:
+                print(f"autopilot: {'running' if cur['alive'] else 'stopped'}, last tick {cur.get('last_tick') or 'none'}"
+                      + (f", errors: {'; '.join(cur['errors'])}" if cur.get("errors") else ""))
         elif a.cmd == "epic":
             if a.ecmd == "new":
                 e = fl.Epic.create(store, a.title, read_input(a.intake))
@@ -313,7 +373,18 @@ def main(argv) -> int:
                 print(f"epic plan recorded. Human approval: /factory:approve {e.id} {e.plan_hash()[:8]}")
             elif a.ecmd == "show":
                 e = fl.Epic(store, a.epic)
-                out({**e.summary(), "intake": (e.dir / "intake.md").read_text(encoding="utf-8")})
+                summary = e.summary()
+                mine = {i["run"] for i in summary["items"] if i["run"]}
+                pairs = [p for p in fl.predict_conflicts(store)["pairs"] if p["a"] in mine or p["b"] in mine]
+                out({**summary, "conflicts": pairs, "intake": (e.dir / "intake.md").read_text(encoding="utf-8")})
+            elif a.ecmd == "autopilot":
+                e = fl.Epic(store, a.epic)
+                e.set_autopilot(a.state == "on")
+                import autopilot
+                cur = autopilot.status(store)
+                print(f"autopilot {a.state} for {e.id}" + (
+                    "" if a.state == "off" or (cur and cur["alive"]) else
+                    "; start it with `factory autopilot --detach`"))
             elif a.ecmd == "dispatch":
                 e = fl.Epic(store, a.epic)
                 created = e.dispatch(limit=a.limit)

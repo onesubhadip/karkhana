@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import autopilot
 import board
 import factorylib as fl
 
@@ -21,7 +22,9 @@ STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/review.js": ("review.js", "text/javascript; charset=utf-8"),
     "/vendor/preact-htm.js": ("vendor/preact-htm.js", "text/javascript; charset=utf-8"),
+    "/vendor/mermaid.min.js": ("vendor/mermaid.min.js", "text/javascript; charset=utf-8"),
     **{f"/fonts/plex-{w}.woff2": (f"vendor/plex-{w}.woff2", "font/woff2") for w in (400, 500, 600)},
 }
 CSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
@@ -78,6 +81,18 @@ class Snapshots:
                                                          (fingerprint(epic.dir), tuple(runs_sig)), epic.summary))
                     except Exception as e:
                         repo["errors"].append(f"{epic.id}: {e}")
+                try:
+                    # Without `age`, which changes every second: the client works it out from last_tick.
+                    pilot = autopilot.status(store)
+                    repo["autopilot"] = {k: v for k, v in pilot.items() if k != "age"} if pilot else None
+                except Exception as e:
+                    repo["autopilot"] = None
+                    repo["errors"].append(f"autopilot: {e}")
+                conflicts = fl.read_json(store.root / "conflicts.json") or {}
+                repo["conflicts"] = conflicts.get("pairs", []) if isinstance(conflicts, dict) else []
+                # Not cached with the run: a newer prediction must not wait for the run's files to change.
+                repo["runs"] = [{**r, "conflicts": fl.conflicts_for(conflicts, r["id"], r.get("head"))}
+                                for r in repo["runs"]]
                 repos.append(repo)
             return {"ts": fl.now(), "repos": repos}
 
@@ -170,6 +185,12 @@ def handler(stores, port, hub):
                     return self.stream()
                 if url.path == "/api/state":
                     return self.send(200, json.dumps(hub.snapshots.take()), "application/json")
+                if url.path == "/api/review":
+                    repo = int(q.get("repo", 0))
+                    if not 0 <= repo < len(stores):
+                        return self.send(400, "bad repo")
+                    run = stores[repo].run(q.get("run", ""))
+                    return self.send(200, json.dumps(board.review(run)), "application/json")
                 if url.path == "/api/artifact":
                     name = q.get("name", "")
                     repo = int(q.get("repo", 0))
@@ -220,9 +241,31 @@ def serve(repos, port, detach) -> int:
     threading.Thread(target=hub.watch, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", port), handler(stores, port, hub))
     server.daemon_threads = True
+    announce(stores, port)
     print(f"dashboard: {url}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        retire(stores)
     return 0
+
+
+def announce(stores, port):
+    """Tell `factory next` where the board is, so a human gate can link to its plan review page."""
+    rec = {"pid": os.getpid(), "port": port, "repos": [str(s.main) for s in stores], "started": fl.now()}
+    for s in stores:
+        try:
+            fl.write_json(s.root / "dashboard.json", rec)
+        except OSError:
+            pass
+
+
+def retire(stores):
+    for s in stores:
+        try:
+            if (fl.read_json(s.root / "dashboard.json") or {}).get("pid") == os.getpid():
+                (s.root / "dashboard.json").unlink()
+        except (OSError, ValueError):
+            pass

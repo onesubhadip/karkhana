@@ -2,6 +2,28 @@
 
 Notable changes to the factory plugin, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version is in `.claude-plugin/plugin.json`. `CHANGES.md` is the review write-up of 2.0, not a changelog.
 
+## [2.3.0] - 2026-12-03
+
+Faster and more autonomous epics in large monorepos, and human gates that are easier to act on from the board.
+
+### Added
+- Plan review from the board: at every human gate `factory next` returns `review_url` (a deep link to a full-width plan review page) and `spec_path`, and the run skill prints both above the approval command, with `factory dashboard --detach` when the board is not running. The page shows the goal, lane, ticket, touched paths, acceptance criteria, the plan reviewer's verdict and findings, the discovery questions and answers, a diff against the previous spec version, and the approval command. `GET /api/review` serves its data; `factory show <run> spec --html` writes it as one self-contained HTML file.
+- Mermaid diagrams: the planner may add ```` ```mermaid ```` blocks under `## Diagrams`; the plan review page draws them with a vendored Mermaid, loaded lazily with `securityLevel: "strict"`, falling back to the source.
+- `/factory:feedback <run> <plan|code> <text>`: push back from any session, recorded by a hook like approvals.
+- Model tags: an agent shows its declared model and effort from its frontmatter when it starts, then the actual model from its transcript. `usage.jsonl` records the model, and Spend breaks tokens down by model.
+- Board: an `Epics` focus switcher replaces the header chips (search, pins, progress, needs-you badges; `#epic=` deep links), and epic lanes collapse to a one-line summary that still shows when a lane needs you.
+- Autopilot: `factory autopilot [--epic E] [--detach | --once | --status | --stop]`, one per repository. Each tick it syncs merges, dispatches and launches ready items of epics with the autopilot on (`factory epic autopilot <epic> on|off`), resumes runs that can continue but have no live session, and predicts conflicts. It never approves, merges or answers; a run it resumed 3 times without progress goes to the `stalled` gate. The board shows its last tick. `/factory:epic` offers it after the epic plan is approved, and `/factory:approve` leaves autopilot runs to it.
+- Conflict prediction: `git merge-tree` between active branches (`factory conflicts`, `factory epic show`, every autopilot tick), shown on both cards.
+- `factory refresh <run>`: when `origin/<base>` moves and the branch conflicts or is more than `refresh.max_behind_commits` behind, `factory next` asks for it. A clean merge with an unchanged `git patch-id` carries review verdicts over and re-runs only verify; otherwise verify and reviews run again, and conflicts go to the builder.
+- Selective verify: `verify` entries may be `{"cmd", "paths"}` and run only when the diff touches their paths, with `{changed_files}` and `{changed_dirs}` placeholders. An epic's last item, risk paths, and a diff no command matches run everything.
+- `verify_concurrency` limits parallel verifies with slot locks; waiting runs show "queued for verify".
+- Epic items may be `"lane": "quick"`.
+
+### Changed
+- Epic items are held only over `epic.exclusive_paths`, not over overlapping `touches`. Set `epic.hold_on_overlap: true` for the old behaviour. The epic planner describes `touches` as a scope hint and names shared hot spots.
+- A run's diff is measured from its merge base with `base_sha`, which a refresh moves to the base it merged.
+- `factory doctor` warns when git is older than 2.38, and shows path-filtered verify commands.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added

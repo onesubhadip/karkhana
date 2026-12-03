@@ -1,6 +1,6 @@
 {
   "name": "factory",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Software factory: takes a feature from request to a reviewed pull request and Jira ticket, with human gates, independent review and a live board.",
   "keywords": ["workflow", "agents", "code-review", "jira", "pull-request"]
 }

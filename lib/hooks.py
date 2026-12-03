@@ -17,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import factorylib as fl  # noqa: E402
 
 APPROVE = re.compile(r"^\s*/factory:approve\s+([a-z0-9-]+)\s+([0-9a-f]{8})\s*$")
+FEEDBACK = re.compile(r"^\s*/factory:feedback\s+([a-z0-9-]+)\s+(plan|code|pr)\s+(\S.*?)\s*$", re.S)
+AGENTS = Path(__file__).resolve().parent.parent / "agents"
 CMD = r"(?:^|[;&|(\n]\s*|[\s/\"'])factory[\"']?\s+"
 # Heredoc bodies are data (a spec or a finding may mention "git push"), not commands.
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2\s*$", re.S | re.M)
@@ -103,7 +105,10 @@ def guard(ev: dict, store: fl.Store):
 
 
 def prompt(ev: dict, store: fl.Store):
-    m = APPROVE.match(ev.get("prompt", ""))
+    text = ev.get("prompt", "")
+    if FEEDBACK.match(text):
+        return feedback(FEEDBACK.match(text), store)
+    m = APPROVE.match(text)
     if not m:
         return
     try:
@@ -115,6 +120,97 @@ def prompt(ev: dict, store: fl.Store):
         "hookEventName": "UserPromptSubmit",
         "additionalContext": f"factory: human approval recorded for {m.group(1)} ({stage}).",
     }}))
+
+
+def feedback(m: re.Match, store: fl.Store):
+    """`/factory:feedback <run> <plan|code> <text>` typed by the user, from any session: recorded here,
+    like an approval, so the words are the human's own and the run's next step changes at once."""
+    run_id, target, text = m.group(1), m.group(2), m.group(3)
+    try:
+        run = store.run(run_id)
+        run.feedback(target, text)
+        n = run.next()
+    except fl.FactoryError as e:
+        print(json.dumps({"decision": "block", "reason": f"factory: {e}"}))
+        return
+    resume = ("its autopilot resumes it within a minute" if run.autopilot else
+              f"resume it with /factory:run {run.id}")
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": f"factory: human feedback on the {'code' if target == 'pr' else target} recorded for "
+                             f"{run.id}; its next step is {n['stage']}, and {resume}.",
+    }}))
+
+
+def declared_model(role: str) -> dict:
+    """`model` and `effort` from an agent's frontmatter (agents/<role>.md), as declared."""
+    out = {"declared": None, "effort": None}
+    if not re.fullmatch(r"[a-z0-9-]+", role or ""):
+        return out
+    try:
+        text = (AGENTS / f"{role}.md").read_text(encoding="utf-8")
+    except OSError:
+        return out
+    m = re.match(r"---\s*\n(.*?)\n---", text, re.S)
+    for line in (m.group(1) if m else "").splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "model" and value.strip():
+            out["declared"] = value.strip()[:60]
+        elif key.strip() == "effort" and value.strip():
+            out["effort"] = value.strip()[:20]
+    return out
+
+
+def model_of(msg: dict) -> str | None:
+    """The model id an assistant message names, skipping Claude Code's synthetic messages."""
+    m = msg.get("model") if isinstance(msg, dict) else None
+    return m[:80] if isinstance(m, str) and m and not m.startswith("<") else None
+
+
+def first_model(path: Path, budget: float = 1.0) -> str | None:
+    """The model of the first assistant message of a transcript, or None while it has none."""
+    deadline = time.monotonic() + budget
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if time.monotonic() > deadline:
+                return None
+            if '"model"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("type") == "assistant":
+                found = model_of(rec.get("message"))
+                if found:
+                    return found
+    return None
+
+
+def note_model(store: fl.Store, run: fl.Run, key: str, **fields):
+    with store.lock(f"models-{run.id}"):
+        models = fl.read_json(run.dir / "models.json", {})
+        models[key] = {**models.get(key, {}), **fields}
+        if len(models) > 200:              # oldest first: keep the file small
+            models = dict(sorted(models.items(), key=lambda kv: kv[1].get("started") or "")[-200:])
+        fl.write_json(run.dir / "models.json", models)
+
+
+def track_model(store: fl.Store, run: fl.Run, ev: dict, kind: str, agent: str):
+    """Declared model on SubagentStart; the actual one from the subagent's transcript as soon as it
+    has an assistant message (PostToolUse inside the subagent), or at the latest on SubagentStop."""
+    key = str(ev.get("agent_id") or agent)
+    role = agent.split(":", 1)[1]
+    if kind == "SubagentStart":
+        note_model(store, run, key, role=role, started=fl.now(), actual=None, **declared_model(role))
+        return
+    known = fl.read_json(run.dir / "models.json", {}).get(key)
+    if known is None or known.get("actual"):
+        return
+    path = transcript_for(ev)
+    found = first_model(path) if path else None
+    if found:
+        note_model(store, run, key, actual=found)
 
 
 def describe(ev: dict) -> str | None:
@@ -169,6 +265,7 @@ def read_usage(path: Path, budget: float = 5.0) -> dict | None:
     amount = lambda v: v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0  # noqa: E731
     deadline = time.monotonic() + budget
     seen: dict[tuple, dict] = {}
+    model = None
     partial = False
     with path.open(encoding="utf-8", errors="replace") as f:
         for n, line in enumerate(f):
@@ -185,10 +282,12 @@ def read_usage(path: Path, budget: float = 5.0) -> dict | None:
             if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
                 continue
             seen[("id", str(msg["id"])) if msg.get("id") else ("line", n)] = msg["usage"]
+            model = model_of(msg) or model
     if not seen:
         return None
     out = {name: sum(amount(u.get(key)) for u in seen.values()) for name, key in USAGE_FIELDS}
     out["messages"] = len(seen)
+    out["model"] = model
     if partial:
         out["partial"] = True
     return out
@@ -198,12 +297,13 @@ def record_usage(run: fl.Run, ev: dict):
     path = transcript_for(ev)
     totals = read_usage(path) if path else None
     if not totals:
-        return                        # nothing recorded reads as "not recorded", never as zero
+        return None                   # nothing recorded reads as "not recorded", never as zero
     rec = {"ts": fl.now(), "agent": ev.get("agent_type"),
            "agent_id": str(ev["agent_id"]) if ev.get("agent_id") else None, **totals}
     # One short line per write with O_APPEND, like Run.event.
     with (run.dir / "usage.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec) + "\n")
+    return rec
 
 
 def track(ev: dict, store: fl.Store):
@@ -216,6 +316,11 @@ def track(ev: dict, store: fl.Store):
         line = describe(ev)
         if line:
             log_activity(store, run, agent.split(":", 1)[-1] or "orchestrator", line)
+    if agent.startswith("factory:") and kind in ("SubagentStart", "PostToolUse", "SubagentStop"):
+        try:
+            track_model(store, run, ev, kind, agent)
+        except Exception:
+            pass                      # the model tag is a nice-to-have; never fail the hook for it
     if kind in ("SubagentStart", "SubagentStop") and agent.startswith("factory:"):
         with store.lock(f"active-{run.id}"):
             active = fl.read_json(run.dir / "active.json", {})
@@ -228,7 +333,9 @@ def track(ev: dict, store: fl.Store):
         run.event("agent_started" if kind == "SubagentStart" else "agent_finished", agent)
         if kind == "SubagentStop":
             try:
-                record_usage(run, ev)
+                rec = record_usage(run, ev)
+                if rec and rec.get("model"):
+                    note_model(store, run, str(ev.get("agent_id") or agent), actual=rec["model"])
             except Exception:
                 pass                  # token figures are a nice-to-have; never fail the hook for them
 

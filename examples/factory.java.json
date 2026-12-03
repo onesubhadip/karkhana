@@ -1,13 +1,23 @@
 {
   "base_branch": "main",
   "verify": [
-    "./gradlew --no-daemon check"
+    "./gradlew --no-daemon spotlessCheck",
+    {"cmd": "./gradlew --no-daemon :pricing:check", "paths": ["pricing/"]},
+    {"cmd": "./gradlew --no-daemon :marketdata:check", "paths": ["marketdata/"]},
+    {"cmd": "./gradlew --no-daemon check", "paths": ["build.gradle.kts", "settings.gradle.kts", "gradle/", "buildSrc/"]}
   ],
   "verify_timeout_seconds": 1800,
+  "verify_concurrency": 2,
   "require_plan_approval": true,
   "max_plan_rounds": 3,
   "max_fix_rounds": 3,
   "max_agent_attempts": 3,
+  "epic": {
+    "max_active": 4,
+    "exclusive_paths": ["gradle/libs.versions.toml", "*/db/migration/", "VERSION"],
+    "hold_on_overlap": false
+  },
+  "refresh": {"max_behind_commits": 50},
   "jvm_review": {
     "path_globs": [
       "*/pricing/*",

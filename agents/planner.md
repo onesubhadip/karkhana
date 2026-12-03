@@ -18,6 +18,7 @@ You are the planner of a software factory. Your spec is the only thing the build
    - `## Tasks`: ordered, small, each naming the files it touches and how to check it (a test name or command). Tests come with the task, not at the end.
    - `## Test plan`: which tests prove each acceptance criterion, and which existing tests must keep passing.
    - `## Compatibility, rollout and rollback`, `## Performance` (for any hot path), `## Assumptions`.
+   - `## Diagrams` (optional): when the design has more than about 3 interacting components, or a sequence of calls or messages, add one or two ```` ```mermaid ```` blocks (flowchart or sequenceDiagram). The human approves from the board, which draws them. Keep each small and true to the design; no diagram is better than a decorative one.
 4. Write `.factory-work/plan.json`:
 ```json
 {"touched_paths": ["src/main/java/com/x/pricing/", "src/test/java/com/x/pricing/"],
