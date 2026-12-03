@@ -16,7 +16,7 @@ import signal
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 WORK_DIR = ".factory-work"          # per-worktree scratch space for agents
@@ -73,8 +73,57 @@ class FactoryError(Exception):
 
 
 # --------------------------------------------------------------------------- basics
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
 def now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(TIME_FORMAT)
+
+# ISO 8601 with a zone; fractional seconds of any length. Not fromisoformat: before Python 3.11
+# it rejects "Z" and fractions that are not 3 or 6 digits, and gh prints both.
+_ISO_TIME = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?"
+                       r"(?:([Zz])|([+-])(\d{2}):?(\d{2}))")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def normalise_time(value) -> str | None:
+    """A host's timestamp in now()'s format (UTC), or None when it gives no usable time.
+    Zone-less values and anything before 1970 (gh's zero time is 0001-01-01) count as no time."""
+    if not isinstance(value, str):
+        return None
+    m = _ISO_TIME.fullmatch(value.strip())
+    if not m:
+        return None
+    y, mo, d, h, mi, s, z, sign, oh, om = m.groups()
+    try:
+        offset = timedelta(0) if z else (1 if sign == "+" else -1) * timedelta(hours=int(oh), minutes=int(om))
+        t = datetime(int(y), int(mo), int(d), int(h), int(mi), int(s), tzinfo=timezone(offset))
+        t = t.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    return t.strftime(TIME_FORMAT) if t >= _EPOCH else None
+
+
+def parse_merge_state(stdout: str) -> dict:
+    """What a PR host says about a PR: gh's `--json state,mergedAt` object (whole output or its
+    last line), or a last line `STATE [TIMESTAMP]`. Earlier lines (script logging) are ignored."""
+    text = (stdout or "").strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    obj = None
+    for candidate in (text, lines[-1] if lines else ""):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                obj = parsed
+                break
+    if obj is not None:
+        state, merged_at = obj.get("state"), obj.get("mergedAt")
+    else:
+        words = lines[-1].split() if lines else []
+        state = words[0] if words else None
+        merged_at = words[1] if len(words) > 1 else None
+    state = str(state).strip().upper() if state is not None else ""
+    return {"state": state or "UNKNOWN", "merged_at": normalise_time(merged_at)}
 
 
 def sha(text: str) -> str:

@@ -637,6 +637,29 @@ class Robustness(Base):
         self.assertFalse(wt.exists())
         self.assertEqual("cancelled", self.nxt(run)["stage"])
 
+class MergeGate(Base):
+    def test_merge_output_and_time_parsing(self):
+        for raw, want in [("2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z"),
+                          ("2026-12-01T15:30:00.123+05:30", "2026-12-01T10:00:00Z"),
+                          ("2026-12-01T10:00:00.123456789Z", "2026-12-01T10:00:00Z"),
+                          ("2026-12-01T05:00:00-0500", "2026-12-01T10:00:00Z"),
+                          (None, None), ("", None), ("0001-01-01T00:00:00Z", None),
+                          ("2026-12-01T10:00:00", None), ("yesterday", None),
+                          ("2026-02-30T10:00:00Z", None), (20261201, None)]:
+            self.assertEqual(want, fl.normalise_time(raw), raw)
+        gh = {"state": "MERGED", "mergedAt": "2026-12-01T10:00:00Z"}
+        for raw, want in [(json.dumps(gh), ("MERGED", "2026-12-01T10:00:00Z")),
+                          (json.dumps(gh, indent=2), ("MERGED", "2026-12-01T10:00:00Z")),
+                          ("fetching...\n" + json.dumps(gh), ("MERGED", "2026-12-01T10:00:00Z")),
+                          ('{"state":"OPEN","mergedAt":null}', ("OPEN", None)),
+                          ("MERGED 2026-12-01T10:00:00Z", ("MERGED", "2026-12-01T10:00:00Z")),
+                          ("merged\n", ("MERGED", None)),
+                          ("checking the host\nstill checking\nOPEN\n\n", ("OPEN", None)),
+                          ("", ("UNKNOWN", None)), ("{}", ("UNKNOWN", None))]:
+            got = fl.parse_merge_state(raw)
+            self.assertEqual(want, (got["state"], got["merged_at"]), raw)
+
+
 class Board(Base):
     def card(self, run):
         c = board.describe(fl.Store(str(self.repo)).run(run))
