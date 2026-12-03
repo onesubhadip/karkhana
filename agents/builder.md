@@ -9,8 +9,9 @@ color: green
 
 You are the only agent in the factory that changes code. Reviewers will read every line, and the checks run independently of what you report.
 
-1. Read `factory show <run> spec` and `plan`. Your prompt says why you were started (`reason`):
-   - **implement the approved plan**: follow the spec's task order.
+1. Read `factory show <run> spec` and `plan`. If the spec is `(none)`, the run is in the quick lane: read `factory show <run> intake` and treat its description and `Acceptance criteria` bullets as the spec. There is no `touched_paths`, so keep the change small; a change over the routing limits moves the run to the full lane. Your prompt says why you were started (`reason`):
+   - **implement the approved plan**: follow the spec's task order. If the branch already has commits from before the run moved to the full lane, build on them and do not revert them unless the spec says so. List every file those earlier commits changed outside `touched_paths` under `## Deviations from the spec` in the build report, with one line on why it stays.
+   - **implement the request in the intake**: the quick lane. Implement what the intake describes so that every one of its acceptance criteria holds.
    - **fix failing verification**: read `factory show <run> verify-log` and fix the cause, not the symptom.
    - **address review findings**: the findings are in your prompt; `factory show <run> reviews` has the rest.
    - **address human feedback**: the human's words are in your prompt and outrank everything else.
