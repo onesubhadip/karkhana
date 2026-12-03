@@ -2638,5 +2638,201 @@ class FollowUp(Base):
         self.assertEqual((parent, "full"), (self.meta(run)["follow_up"], self.meta(run)["lane"]))
 
 
+class EndToEnd(Base):
+    """Every lane driven only through the CLI, as the orchestrator and its agents drive it, to done."""
+
+    def art(self, run):
+        return self.repo / ".git" / "factory" / "runs" / run / "artifacts"
+
+    def meta(self, run):
+        return json.loads((self.art(run).parent / "run.json").read_text())
+
+    def head(self, wt):
+        return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+
+    def commits(self, run, wt):
+        return sh(["git", "rev-list", f"{self.meta(run)['base_sha']}..HEAD"], wt).stdout.split()
+
+    def new_run(self, *args, intake="please add a thing", title="e2e thing"):
+        d = json.loads(self.f("new", "--title", title, *args, stdin=intake).stdout)
+        return d["run"], Path(d["worktree"])
+
+    def review(self, run):
+        """Every reviewer the review step asks for approves, accounting for each criterion."""
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"], n)
+        for a in n["agents"]:
+            r = a.split(":")[1].split("-")[0]
+            self.f("review", run, r, n["sha"],
+                   stdin=json.dumps(verdict_for(r, OK, len(n["acceptance_criteria"]))))
+        return n
+
+    def to_merge_gate(self, run, wt):
+        """From committed work to the merge gate: report, verify, reviews, PR. Returns (review step, gate)."""
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("verify", run)
+        step = self.review(run)
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.f("pr", run)
+        gate = self.nxt(run)
+        self.assertEqual(("awaiting_merge", True), (gate["stage"], gate.get("needs_human")), gate)
+        return step, gate
+
+    def ship(self, run, wt):
+        """to_merge_gate(), then the human approves the merge. Returns the review step."""
+        step, gate = self.to_merge_gate(run, wt)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        return step
+
+    def full_done(self, title="parent thing"):
+        run, wt = self.to_build(title)
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.ship(run, wt)
+        return run
+
+    def assert_invariants(self, run):
+        """What every lane ends with: passing checks and a code review at the merged head, and the
+        human's merge approval for that head recorded before the merge."""
+        self.assertEqual("done", self.nxt(run)["stage"])
+        art = self.art(run)
+        head = json.loads((art / "pr.json").read_text())["sha"]
+        rec = json.loads((art / "verify" / f"{head[:12]}.json").read_text())
+        self.assertEqual((head, True), (rec["sha"], rec["passed"]))
+        code = json.loads((art / "reviews" / f"{head[:12]}-code.json").read_text())
+        self.assertEqual((head, "approve"), (code["sha"], code["verdict"]))
+        merge = [a for a in json.loads((art / "approvals.json").read_text()) if a["stage"] == "awaiting_merge"]
+        self.assertEqual([head], [a["key"] for a in merge])
+        events = fl.Store(str(self.repo)).run(run).events()
+        approved = [i for i, e in enumerate(events)
+                    if e["kind"] == "approved" and e["detail"].startswith("awaiting_merge by human via")]
+        merged = [i for i, e in enumerate(events) if e["kind"] == "merged"]
+        self.assertEqual(1, len(approved), events)
+        self.assertEqual(1, len(merged), events)
+        self.assertLess(approved[0], merged[0])
+
+    def test_e2e_quick_run_passes(self):
+        run, wt = self.new_run("--quick", intake=QUICK_INTAKE)
+        n = self.nxt(run)
+        self.assertEqual(("build", "factory:builder"), (n["stage"], n["agent"]))
+        self.commit(wt, "src/greet.txt", "hello\n")
+        step = self.ship(run, wt)
+        self.assertEqual(QUICK_CRITERIA, step["acceptance_criteria"])
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertFalse((self.art(run) / "spec.md").exists())
+        self.assert_invariants(run)
+
+    def test_e2e_quick_run_rerouted_keeps_commits(self):
+        run, wt = self.new_run("--quick", intake=QUICK_INTAKE)
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        big = self.head(wt)
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        self.assertEqual("full", self.meta(run)["lane"])
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        self.commit(wt, "src/B.java", "class B {}\n")
+        step = self.ship(run, wt)
+        self.assertEqual(PLAN["acceptance_criteria"], step["acceptance_criteria"])
+        self.assertIn(big, self.commits(run, wt))
+        self.assert_invariants(run)
+
+    def test_e2e_follow_up_of_merged_run(self):
+        parent = self.full_done()
+        run, wt = self.new_run("--follow-up", parent, intake=FOLLOW_INTAKE, title="follow up")
+        n = self.nxt(run)
+        self.assertEqual(("build", FollowUp.REASON), (n["stage"], n["reason"]))
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        step = self.ship(run, wt)
+        self.assertEqual((FollowUp.CRITERIA, parent), (step["acceptance_criteria"], step["follow_up"]))
+        self.assertFalse((self.art(run) / "plan-reviews.json").exists())
+        self.assertNotIn("plan_required", self.meta(run))
+        self.assert_invariants(parent)
+        self.assert_invariants(run)
+
+    def test_e2e_oversized_follow_up_keeps_commits(self):
+        parent = self.full_done()
+        run, wt = self.new_run("--follow-up", parent, intake=FOLLOW_INTAKE, title="big follow up")
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        big = self.head(wt)
+        n = self.nxt(run)
+        self.assertEqual(("spec", "factory:planner", parent), (n["stage"], n["agent"], n["follow_up"]))
+        self.assertIn("61 changed lines, over the limit of 60", n["plan_required"])
+        self.spec(run, wt, SPEC + "Also log each greeting.\n", FOLD_PLAN)
+        self.assertEqual("plan_review", self.nxt(run)["stage"])
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_plan_approval", gate["stage"], gate)
+        self.human(gate["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        step = self.ship(run, wt)
+        self.assertEqual(FOLD_PLAN["acceptance_criteria"], step["acceptance_criteria"])
+        self.assertIn(big, self.commits(run, wt))
+        self.assertEqual("full", self.meta(run)["lane"])
+        self.assert_invariants(run)
+
+    def test_e2e_full_run_security_skipped(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        step = self.ship(run, wt)
+        self.assertEqual(["factory:code-reviewer"], step["agents"])
+        self.assertNotIn("follow_up", step)
+        self.assertIn("security review: skipped", self.f("show", run, "pr-body").stdout)
+        self.assert_invariants(run)
+
+    def test_e2e_merge_gate_refuses_open_then_accepts_merged(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        _, gate = self.to_merge_gate(run, wt)
+        MergeGate.fake_host(self, "OPEN")
+        out = self.human(gate["approval_command"])
+        self.assertIn("block", out)
+        self.assertIn("OPEN", out)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        self.assertNotIn("merged", json.loads((self.art(run) / "pr.json").read_text()))
+        self.assertEqual([], [a for a in json.loads((self.art(run) / "approvals.json").read_text())
+                              if a["stage"] == "awaiting_merge"])
+        MergeGate.fake_host(self, "MERGED 2026-12-01T10:00:00Z")
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual("2026-12-01T10:00:00Z", json.loads((self.art(run) / "pr.json").read_text())["merged"])
+        self.assertEqual(2, len(MergeGate.host_calls(self)))
+        self.assert_invariants(run)
+
+    def test_no_lane_skips_verify_review_or_merge_gate(self):
+        for lane in ("quick", "follow-up", "full"):
+            with self.subTest(lane):
+                if lane == "quick":
+                    run, wt = self.new_run("--quick", intake=QUICK_INTAKE, title="quick gates")
+                elif lane == "follow-up":
+                    run, wt = self.new_run("--follow-up", self.full_done(), intake=FOLLOW_INTAKE,
+                                           title="follow-up gates")
+                else:
+                    run, wt = self.to_build("full gates")
+                self.commit(wt, "src/greet.txt", "hello\n")
+                self.report(run, wt)
+                p = self.f("pr", run, ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("gates not satisfied; run is at stage verify", p.stderr)
+                self.f("verify", run)
+                p = self.f("pr", run, ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("gates not satisfied; run is at stage review", p.stderr)
+                self.assertFalse((self.art(run) / "pr.json").exists())
+                self.review(run)
+                self.f("pr", run)
+                gate = self.nxt(run)
+                self.assertEqual(("awaiting_merge", True), (gate["stage"], gate.get("needs_human")), gate)
+                p = self.f("approve", run, gate["approval_command"].split()[-1], ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("your own terminal", p.stderr)
+                self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+                self.assertNotIn("merged", json.loads((self.art(run) / "pr.json").read_text()))
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
