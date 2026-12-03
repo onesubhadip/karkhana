@@ -1,0 +1,1200 @@
+"""Factory core: state store, gates and the deterministic "what happens next" logic.
+
+The stage of a run is never stored. It is derived from recorded evidence (artifacts,
+verdicts bound to a hash or commit, approvals), so a crashed or restarted session
+resumes exactly where the evidence says it is, and no agent can talk its way past a gate.
+"""
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+WORK_DIR = ".factory-work"          # per-worktree scratch space for agents
+CONFIG_PATH = ".claude/factory.json"
+SEVERITIES = ("blocker", "major", "minor", "nit")
+REVIEWERS = ("code", "security", "jvm")
+CRITERION_STATES = ("met", "unmet", "untested")
+TICKET_KEY = re.compile(r"[A-Z][A-Z0-9_]+-\d+")
+# Headings a spec must have. Cheap models skip sections; this is a floor, not a style guide.
+SPEC_SECTIONS = {
+    "Goal": r"^goals?\b", "Non-goals": r"non-?goals?|out of scope", "Design": r"design|approach",
+    "Tasks": r"tasks|implementation steps", "Test plan": r"test(ing)? plan|tests",
+}
+# Events that mean the run moved forward. Agent attempts are counted since the last one.
+PROGRESS = {"created", "submitted", "plan_review", "review", "verify", "approved", "feedback",
+            "pr", "ticket", "merged"}
+
+DEFAULT_CONFIG = {
+    "base_branch": "main",
+    "verify": [],
+    "verify_timeout_seconds": 1800,
+    "require_plan_approval": True,
+    "max_plan_rounds": 3,
+    "max_fix_rounds": 3,
+    "max_agent_attempts": 3,
+    "jvm_review": {
+        "path_globs": [],
+        "content_signals": [
+            r"\bsynchronized\b", r"\bvolatile\b", r"\bAtomic\w+", r"\b\w*Lock\b",
+            r"\bThread(Local)?\b", r"\bExecutor\w*", r"\bCompletableFuture\b",
+            r"\.(parallel)?[sS]tream\(", r"\bByteBuffer\b", r"\bUnsafe\b", r"\bVarHandle\b",
+            r"\bBigDecimal\b", r"\bConcurrent\w+", r"\bRingBuffer\b", r"-XX:",
+        ],
+        "always_files": ["*.vmoptions", "jvm.options", "*.jfc"],
+    },
+    "pr": {"provider": "github", "draft": True, "command": [], "status_command": []},
+    "tracker": {
+        "provider": "none",          # none | jira | command
+        "required": True,            # false: a tracker outage never blocks a run
+        "jira": {
+            "base_url": "", "project": "", "issue_type": "Story", "epic_issue_type": "Epic",
+            "labels": ["factory"], "api_version": "3",
+            "transitions": {"started": "In Progress", "pr_open": "In Review", "merged": "Done"},
+            "email_env": "JIRA_EMAIL", "token_env": "JIRA_API_TOKEN", "pat_env": "JIRA_PAT",
+        },
+        "command": {"create": [], "event": []},
+    },
+    "epic": {"max_active": 3},
+}
+
+
+class FactoryError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- basics
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def git(args, cwd=None, check=True) -> str:
+    # Optional locks off: the dashboard polls `git status` while agents are committing.
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
+                       env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    if check and p.returncode != 0:
+        raise FactoryError(f"git {' '.join(args)} failed: {p.stderr.strip()}")
+    return p.stdout.strip()
+
+
+def repo_paths(cwd=None):
+    """Return (worktree_root, git_common_dir, main_checkout_root)."""
+    cwd = str(cwd or os.getcwd())
+    top = Path(git(["rev-parse", "--show-toplevel"], cwd)).resolve()
+    common = Path(git(["rev-parse", "--git-common-dir"], cwd))
+    if not common.is_absolute():
+        common = Path(cwd) / common
+    common = common.resolve()
+    return top, common, common.parent
+
+
+def read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def write_text(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_json(path: Path, data):
+    write_text(path, json.dumps(data, indent=2))
+
+
+def merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in (over or {}).items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def slug(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return (s[:32].rstrip("-")) or "work"
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+    return True
+
+
+def check_config(cfg: dict) -> list[str]:
+    """Problems with a merged configuration, worded for the person who has to fix them."""
+    bad = []
+
+    def want(cond, msg):
+        if not cond:
+            bad.append(msg)
+
+    want(isinstance(cfg.get("base_branch"), str) and cfg["base_branch"], "base_branch must be a branch name")
+    want(isinstance(cfg.get("verify"), list) and all(isinstance(c, str) and c.strip() for c in cfg["verify"]),
+         "verify must be a list of shell commands")
+    for k in ("verify_timeout_seconds", "max_plan_rounds", "max_fix_rounds", "max_agent_attempts"):
+        want(isinstance(cfg.get(k), int) and cfg[k] > 0, f"{k} must be a positive whole number")
+    want(isinstance(cfg.get("require_plan_approval"), bool), "require_plan_approval must be true or false")
+    pr = cfg.get("pr", {})
+    want(pr.get("provider") in ("github", "command", "manual", "none"),
+         "pr.provider must be github, command, manual or none")
+    if pr.get("provider") == "command":
+        want(bool(pr.get("command")), "pr.provider is command, so pr.command must be set")
+    tr = cfg.get("tracker", {})
+    want(tr.get("provider") in ("none", "jira", "command"), "tracker.provider must be none, jira or command")
+    if tr.get("provider") == "jira":
+        j = tr.get("jira", {})
+        want(str(j.get("base_url") or os.environ.get("JIRA_BASE_URL", "")).startswith(("https://", "http://")),
+             "tracker.jira.base_url must be your Jira URL, e.g. https://yourco.atlassian.net")
+        want(bool(j.get("project")), "tracker.jira.project must be a Jira project key, e.g. PRICE")
+        want(str(j.get("api_version")) in ("2", "3"), "tracker.jira.api_version must be 3 (Cloud) or 2 (Data Center)")
+    if tr.get("provider") == "command":
+        want(bool(tr.get("command", {}).get("create")), "tracker.provider is command, so tracker.command.create must be set")
+    want(isinstance(cfg.get("epic", {}).get("max_active"), int) and cfg["epic"]["max_active"] > 0,
+         "epic.max_active must be a positive whole number")
+    return bad
+
+
+# --------------------------------------------------------------------------- store
+_held = threading.local()
+
+
+class Store:
+    """Shared by every worktree of one repository: <git-common-dir>/factory."""
+
+    def __init__(self, cwd=None):
+        self.worktree, self.common, self.main = repo_paths(cwd)
+        self.root = self.common / "factory"
+
+    def raw_config(self) -> dict:
+        # The main checkout's copy wins, so a build agent cannot relax its own gates
+        # by editing the config inside its worktree.
+        raw = read_json(self.main / CONFIG_PATH)
+        if raw is None:
+            raw = read_json(self.worktree / CONFIG_PATH, {})
+        return raw
+
+    def config(self) -> dict:
+        try:
+            cfg = merge(DEFAULT_CONFIG, self.raw_config())
+        except json.JSONDecodeError as e:
+            raise FactoryError(f"{CONFIG_PATH} is not valid JSON: {e}")
+        problems = check_config(cfg)
+        if problems:
+            raise FactoryError(f"{CONFIG_PATH}: " + "; ".join(problems))
+        return cfg
+
+    @contextlib.contextmanager
+    def lock(self, name: str, timeout=30.0, stale=900.0):
+        """Cross-process lock. Re-entrant in one thread; a dead holder's lock is broken."""
+        held = getattr(_held, "names", None)
+        if held is None:
+            held = _held.names = {}
+        if held.get(name):
+            held[name] += 1
+            try:
+                yield
+            finally:
+                held[name] -= 1
+            return
+        path = self.root / "locks" / f"{name}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
+                break
+            except FileExistsError:
+                if self._stale(path, stale):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
+                    continue
+                if time.time() > deadline:
+                    raise FactoryError(f"lock {path} is held by a running factory process")
+                time.sleep(0.05)
+        held[name] = 1
+        try:
+            yield
+        finally:
+            held.pop(name, None)
+            os.close(fd)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+
+    @staticmethod
+    def _stale(path: Path, stale: float) -> bool:
+        try:
+            pid, _, _ = path.read_text().partition(" ")
+            age = time.time() - path.stat().st_mtime
+        except (FileNotFoundError, ValueError):
+            return False
+        if pid.isdigit() and not pid_alive(int(pid)):
+            return True
+        return age > stale or (not pid and age > 5)
+
+    def stale_locks(self) -> list[Path]:
+        base = self.root / "locks"
+        return [p for p in base.glob("*.lock") if self._stale(p, 900.0)] if base.exists() else []
+
+    # runs ------------------------------------------------------------------
+    def run_dir(self, run_id: str) -> Path:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", run_id or ""):
+            raise FactoryError(f"invalid run id: {run_id!r}")
+        return self.root / "runs" / run_id
+
+    def run(self, run_id: str) -> "Run":
+        d = self.run_dir(run_id)
+        if not (d / "run.json").exists():
+            raise FactoryError(f"unknown run: {run_id}")
+        return Run(self, run_id)
+
+    def runs(self):
+        base = self.root / "runs"
+        if not base.exists():
+            return []
+        return [Run(self, p.name) for p in sorted(base.iterdir()) if (p / "run.json").exists()]
+
+    def run_for_worktree(self, path=None):
+        target = Path(path or self.worktree).resolve()
+        for r in self.runs():
+            if Path(r.meta["worktree"]).resolve() == target:
+                return r
+        return None
+
+    def new_id(self, kind: str, title: str) -> str:
+        base = slug(title)
+        n = 1
+        while True:
+            cand = base if n == 1 else f"{base}-{n}"
+            if kind == "epic":
+                cand = f"epic-{cand}"
+            if not (self.root / "runs" / cand).exists() and not (self.root / "epics" / cand).exists():
+                return cand
+            n += 1
+
+    def create_run(self, title: str, intake: str, base: str | None = None, epic=None, item=None,
+                   fetch=True, ticket: str | None = None) -> "Run":
+        cfg = self.config()
+        base = base or cfg["base_branch"]
+        if ticket and not TICKET_KEY.fullmatch(ticket):
+            raise FactoryError(f"{ticket!r} does not look like a ticket key such as PRICE-123")
+        if not intake.strip():
+            raise FactoryError("the request is empty; describe what should be built")
+        start = base
+        # Network outside the lock, so a slow fetch never blocks other factories starting.
+        if fetch and git(["remote"], self.main, check=False):
+            git(["fetch", "--quiet", "origin", base], self.main, check=False)
+            if git(["rev-parse", "--verify", "--quiet", f"origin/{base}"], self.main, check=False):
+                start = f"origin/{base}"
+        base_sha = git(["rev-parse", "--verify", f"{start}^{{commit}}"], self.main)
+        with self.lock("create"):
+            run_id = self.new_id("run", title)
+            branch = f"factory/{run_id}"
+            wt = self.main / ".claude" / "worktrees" / f"factory-{run_id}"
+            self._exclude()
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            git(["worktree", "add", "-q", "-b", branch, str(wt), base_sha], self.main)
+            (wt / WORK_DIR).mkdir(exist_ok=True)
+            d = self.run_dir(run_id)
+            write_json(d / "run.json", {
+                "id": run_id, "title": title, "branch": branch, "base": base, "base_sha": base_sha,
+                "worktree": str(wt), "epic": epic, "item": item, "created": now(), "ticket": ticket,
+            })
+            write_text(d / "artifacts" / "intake.md", intake.strip() + "\n")
+        r = Run(self, run_id)
+        r.event("created", f"branch {branch} from {base}@{base_sha[:8]}" + (f", ticket {ticket}" if ticket else ""))
+        return r
+
+    def _exclude(self):
+        path = self.common / "info" / "exclude"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        have = path.read_text(encoding="utf-8") if path.exists() else ""
+        missing = [p for p in (f"{WORK_DIR}/", ".claude/worktrees/") if p not in have.split()]
+        if missing:
+            with path.open("a", encoding="utf-8") as f:
+                f.write(("" if have.endswith("\n") or not have else "\n") + "\n".join(missing) + "\n")
+
+
+# --------------------------------------------------------------------------- run
+def normalise_questions(raw) -> list[dict]:
+    """Discovery questions: plain strings (old runs) or {question, why, options, recommended}."""
+    if not isinstance(raw, list):
+        raise FactoryError("discovery --meta must be a JSON list of questions")
+    out = []
+    for q in raw:
+        if isinstance(q, str) and q.strip():
+            out.append({"question": q.strip(), "why": "", "options": [], "recommended": ""})
+        elif isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip():
+            opts = q.get("options") or []
+            if not isinstance(opts, list) or not all(isinstance(o, str) for o in opts):
+                raise FactoryError("question options must be a list of strings")
+            out.append({"question": q["question"].strip(), "why": str(q.get("why") or ""),
+                        "options": opts[:4], "recommended": str(q.get("recommended") or "")})
+        else:
+            raise FactoryError("each question needs a non-empty 'question' text")
+    if len(out) > 5:
+        raise FactoryError("ask at most 5 questions; keep only those whose answer changes the design")
+    return out
+
+
+def headings(markdown: str) -> set[str]:
+    return {re.sub(r"[^a-z -]", "", m.group(1).lower()).strip()
+            for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", markdown, re.M)}
+
+
+class Run:
+    def __init__(self, store: Store, run_id: str):
+        self.store, self.id = store, run_id
+        self.dir = store.run_dir(run_id)
+        self.meta = read_json(self.dir / "run.json")
+        self.art = self.dir / "artifacts"
+
+    @property
+    def wt(self) -> Path:
+        return Path(self.meta["worktree"])
+
+    def locked(self):
+        return self.store.lock(f"run-{self.id}")
+
+    def update(self, **kw):
+        with self.locked():
+            self.meta = read_json(self.dir / "run.json")
+            self.meta.update(kw)
+            write_json(self.dir / "run.json", self.meta)
+
+    def event(self, kind: str, detail: str = ""):
+        # One short line per write with O_APPEND: atomic on local file systems.
+        with (self.dir / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now(), "kind": kind, "detail": detail[:500]}) + "\n")
+
+    def events(self, limit=None):
+        try:
+            lines = (self.dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+        out = []
+        for line in lines[-limit:] if limit else lines:
+            with contextlib.suppress(json.JSONDecodeError):
+                out.append(json.loads(line))
+        return out
+
+    def text(self, name: str):
+        p = self.art / name
+        return p.read_text(encoding="utf-8") if p.exists() else None
+
+    def data(self, name: str, default=None):
+        return read_json(self.art / name, default)
+
+    # git facts -------------------------------------------------------------
+    def head(self) -> str:
+        return git(["rev-parse", "HEAD"], self.wt)
+
+    def dirty(self) -> list[str]:
+        out = git(["status", "--porcelain", "--untracked-files=all"], self.wt)
+        return [l for l in out.splitlines() if l and f"{WORK_DIR}/" not in l]
+
+    def changed_files(self) -> list[str]:
+        out = git(["diff", "--name-only", f"{self.meta['base_sha']}..HEAD"], self.wt)
+        return [l for l in out.splitlines() if l]
+
+    def diffstat(self) -> dict:
+        out = git(["diff", "--shortstat", f"{self.meta['base_sha']}..HEAD"], self.wt, check=False)
+        num = lambda word: int((re.search(rf"(\d+) {word}", out) or [0, 0])[1])
+        return {"files": num("file"), "added": num("insertion"), "removed": num("deletion"),
+                "commits": int(git(["rev-list", "--count", f"{self.meta['base_sha']}..HEAD"], self.wt, check=False) or 0)}
+
+    # spec ------------------------------------------------------------------
+    def spec_hash(self):
+        spec = self.text("spec.md")
+        if spec is None:
+            return None
+        return sha(spec + "\0" + json.dumps(self.data("plan.json", {}), sort_keys=True))
+
+    def acceptance(self) -> list[str]:
+        return self.data("plan.json", {}).get("acceptance_criteria", [])
+
+    def questions(self) -> list[dict]:
+        return normalise_questions(self.data("questions.json", []))
+
+    def submit(self, kind: str, body: str, meta: str | None = None):
+        if not body.strip():
+            raise FactoryError(f"{kind} is empty")
+        with self.locked():
+            self._submit(kind, body, meta)
+        self.event("submitted", kind)
+
+    def _submit(self, kind, body, meta):
+        if kind == "discovery":
+            questions = normalise_questions(json.loads(meta) if meta else [])
+            write_text(self.art / "discovery.md", body)
+            write_json(self.art / "questions.json", questions)
+        elif kind == "answers":
+            if self.text("discovery.md") is None:
+                raise FactoryError("no discovery yet")
+            write_text(self.art / "answers.md", body)
+        elif kind == "spec":
+            if meta is None:
+                raise FactoryError("spec needs --meta plan.json")
+            plan = json.loads(meta)
+            if not isinstance(plan, dict):
+                raise FactoryError("plan.json must be a JSON object")
+            paths = plan.get("touched_paths")
+            if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+                raise FactoryError("plan.json needs a non-empty touched_paths list of paths")
+            crit = plan.get("acceptance_criteria")
+            if not isinstance(crit, list) or not crit or not all(isinstance(c, str) and c.strip() for c in crit):
+                raise FactoryError("plan.json needs a non-empty acceptance_criteria list of strings")
+            if len(crit) > 15:
+                raise FactoryError("more than 15 acceptance criteria: split the work with /factory:epic")
+            if "needs_jvm_review" in plan and not isinstance(plan["needs_jvm_review"], bool):
+                raise FactoryError("needs_jvm_review must be true or false")
+            have = headings(body)
+            missing = [name for name, pat in SPEC_SECTIONS.items() if not any(re.search(pat, h) for h in have)]
+            if missing:
+                raise FactoryError("spec.md is missing these sections (as headings): " + ", ".join(missing))
+            rev = len(list(self.art.glob("spec.v*.md"))) + 1
+            write_text(self.art / "spec.md", body)
+            write_text(self.art / f"spec.v{rev}.md", body)
+            write_json(self.art / "plan.json", plan)
+        elif kind == "build-report":
+            if self.dirty():
+                raise FactoryError("commit your work before submitting the build report")
+            if self.head() == self.meta["base_sha"]:
+                raise FactoryError("there are no commits on this run yet")
+            if not any(re.search(r"^tests?\b|testing|verification", h) for h in headings(body)):
+                raise FactoryError("the build report needs a '## Tests run' section listing what you ran")
+            write_text(self.art / "build-report.md", body)
+            write_json(self.art / "build.json", {"spec_hash": self.spec_hash(), "sha": self.head(), "ts": now(),
+                                                 "at": time.time()})
+        elif kind == "pr-summary":
+            write_text(self.art / "pr-summary.md", body)
+        else:
+            raise FactoryError(f"unknown artifact kind: {kind}")
+
+    # verdicts --------------------------------------------------------------
+    @staticmethod
+    def parse_verdict(raw: str, criteria: list[str] | None = None) -> dict:
+        try:
+            v = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise FactoryError(f"verdict is not valid JSON: {e}")
+        if not isinstance(v, dict) or v.get("verdict") not in ("approve", "changes_requested"):
+            raise FactoryError('verdict must be "approve" or "changes_requested"')
+        findings = v.setdefault("findings", [])
+        if not isinstance(findings, list):
+            raise FactoryError("findings must be a list")
+        for f in findings:
+            if not isinstance(f, dict) or f.get("severity") not in SEVERITIES or not f.get("title"):
+                raise FactoryError(f"every finding needs a title and a severity in {SEVERITIES}")
+            if f["severity"] in ("blocker", "major") and not (f.get("detail") or f.get("description")):
+                raise FactoryError(f"finding '{f['title']}' is {f['severity']} but has no concrete failure scenario in 'detail'")
+        serious = [f for f in findings if f["severity"] in ("blocker", "major")]
+        if v["verdict"] == "approve" and serious:
+            raise FactoryError("cannot approve with blocker or major findings open")
+        if v["verdict"] == "changes_requested" and not findings:
+            raise FactoryError("changes_requested needs at least one finding")
+        if not v.get("summary"):
+            raise FactoryError("verdict needs a summary")
+        if criteria is not None:
+            got = v.get("criteria")
+            if not isinstance(got, list) or len(got) != len(criteria):
+                raise FactoryError(f"code review needs a 'criteria' list with one entry per acceptance criterion "
+                                   f"({len(criteria)}), in plan order")
+            for i, c in enumerate(got):
+                if not isinstance(c, dict) or c.get("status") not in CRITERION_STATES or not c.get("evidence"):
+                    raise FactoryError(f"criterion {i + 1} needs a status in {CRITERION_STATES} and evidence "
+                                       "(the test or code that shows it)")
+                c["criterion"] = criteria[i]
+            if v["verdict"] == "approve" and any(c["status"] != "met" for c in got):
+                raise FactoryError("cannot approve while an acceptance criterion is unmet or untested")
+        return v
+
+    def plan_review(self, spec_hash: str, raw: str):
+        with self.locked():
+            current = self.spec_hash()
+            if current is None:
+                raise FactoryError("no spec to review")
+            if len(spec_hash) < 8 or not current.startswith(spec_hash):
+                raise FactoryError(f"spec changed or hash wrong; current is {current[:8]}")
+            v = self.parse_verdict(raw)
+            v.update(spec_hash=current, ts=now())
+            hist = self.data("plan-reviews.json", [])
+            hist.append(v)
+            write_json(self.art / "plan-reviews.json", hist)
+        self.event("plan_review", f"{v['verdict']} ({len(v['findings'])} findings)")
+
+    def review(self, reviewer: str, commit: str, raw: str):
+        if reviewer not in REVIEWERS:
+            raise FactoryError(f"reviewer must be one of {REVIEWERS}")
+        head = self.head()
+        if len(commit) < 8 or not head.startswith(commit):
+            raise FactoryError(f"review is for {commit[:8]} but HEAD is {head[:8]}; review again")
+        if self.dirty():
+            raise FactoryError("worktree has uncommitted changes; a review must cover a clean commit")
+        v = self.parse_verdict(raw, self.acceptance() if reviewer == "code" else None)
+        v.update(reviewer=reviewer, sha=head, ts=now(), at=time.time())
+        write_json(self.art / "reviews" / f"{head[:12]}-{reviewer}.json", v)
+        self.event("review", f"{reviewer}: {v['verdict']} @ {head[:8]}")
+
+    def reviews_at(self, head: str) -> dict:
+        out = {}
+        for r in REVIEWERS:
+            v = read_json(self.art / "reviews" / f"{head[:12]}-{r}.json")
+            if v:
+                out[r] = v
+        return out
+
+    def triage(self) -> dict:
+        """Which reviewers are required, decided from the diff rather than by the builder."""
+        cfg = self.store.config()["jvm_review"]
+        files = self.changed_files()
+        reasons = []
+        if self.data("plan.json", {}).get("needs_jvm_review"):
+            reasons.append("planner flagged the change as performance sensitive")
+        for f in files:
+            name = f.rsplit("/", 1)[-1]
+            if any(fnmatch.fnmatch(name, g) for g in cfg["always_files"]):
+                reasons.append(f"JVM config file changed: {f}")
+            if any(fnmatch.fnmatch(f, g) for g in cfg["path_globs"]):
+                reasons.append(f"hot path changed: {f}")
+        diff = git(["diff", "-U0", f"{self.meta['base_sha']}..HEAD", "--",
+                    "*.java", "*.kt", "*.scala", "*.gradle", "*.kts", "pom.xml", "*.vmoptions"], self.wt)
+        added = "\n".join(l[1:] for l in diff.splitlines()
+                          if l.startswith("+") and not l.startswith("+++")
+                          and not l[1:].lstrip().startswith(("import ", "//", "*")))
+        hits = [p for p in cfg["content_signals"] if re.search(p, added)]
+        if hits:
+            reasons.append("added lines match performance signals: " + ", ".join(hits[:4]))
+        planned = self.data("plan.json", {}).get("touched_paths", [])
+        drift = [f for f in files if not any(path_matches(f, p) for p in planned)]
+        required = ["code", "security"] + (["jvm"] if reasons else [])
+        return {"required": required, "jvm_reasons": reasons[:6], "files": files, "outside_plan": drift}
+
+    # verification ----------------------------------------------------------
+    def verification(self, head: str):
+        return read_json(self.art / "verify" / f"{head[:12]}.json")
+
+    def verify(self) -> dict:
+        cfg = self.store.config()
+        cmds, limit = cfg["verify"], cfg["verify_timeout_seconds"]
+        if not cmds:
+            raise FactoryError(f"no verify commands configured in {CONFIG_PATH}")
+        if self.dirty():
+            raise FactoryError("commit or discard changes before verifying")
+        head = self.head()
+        results, log = [], []
+        marker, since = self.dir / "verifying.json", now()
+        try:
+            for cmd in cmds:
+                write_json(marker, {"cmd": cmd, "since": since, "sha": head})      # shown live on the board
+                started = time.time()
+                code, output = run_shell(cmd, self.wt, limit)
+                results.append({"cmd": cmd, "exit": code, "seconds": round(time.time() - started, 1)})
+                log.append(f"$ {cmd}\n{output[-12000:]}\n[exit {code}]\n")
+                if code != 0:
+                    break
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                marker.unlink()
+        passed = all(r["exit"] == 0 for r in results)
+        if self.dirty():
+            passed = False
+            log.append("verify commands left tracked or unignored files modified:\n" + "\n".join(self.dirty()))
+        rec = {"sha": head, "passed": passed, "results": results, "ts": now(), "at": time.time()}
+        with self.locked():
+            write_json(self.art / "verify" / f"{head[:12]}.json", rec)
+            write_text(self.art / "verify" / f"{head[:12]}.log", "\n".join(log))
+        self.event("verify", f"{'passed' if passed else 'FAILED'} @ {head[:8]}")
+        return rec
+
+    def failed_shas(self) -> set:
+        bad = set()
+        for p in (self.art / "verify").glob("*.json"):
+            v = read_json(p)
+            if not v["passed"]:
+                bad.add(v["sha"])
+        for p in (self.art / "reviews").glob("*.json"):
+            v = read_json(p)
+            if v["verdict"] == "changes_requested":
+                bad.add(v["sha"])
+        return bad
+
+    # human input -----------------------------------------------------------
+    def feedback(self, target: str, text: str):
+        if not text.strip():
+            raise FactoryError("feedback is empty")
+        target = "code" if target == "pr" else target
+        with self.locked():
+            items = self.data("feedback.json", [])
+            if target == "plan":
+                key = self.spec_hash()
+            elif target == "code":
+                if not self.data("build.json"):
+                    raise FactoryError("there is no build yet; give feedback on the plan instead")
+                key = self.head()
+            else:
+                raise FactoryError("target must be plan or code")
+            if key is None:
+                raise FactoryError("nothing to give feedback on yet")
+            items.append({"target": target, "key": key, "text": text, "ts": now()})
+            write_json(self.art / "feedback.json", items)
+        self.event("feedback", f"{target}: {text}")
+
+    def open_feedback(self, target: str, key: str):
+        targets = ("code", "pr") if target == "code" else (target,)
+        return [f["text"] for f in self.data("feedback.json", []) if f["target"] in targets and f["key"] == key]
+
+    def approvals(self, stage=None, key=None) -> list[dict]:
+        return [a for a in self.data("approvals.json", [])
+                if (stage is None or a["stage"] in ((stage,) if isinstance(stage, str) else stage))
+                and (key is None or a["key"] == key)]
+
+    # stall detection -----------------------------------------------------------
+    def attempts(self, agent: str) -> tuple[int, str]:
+        """How often `agent` started since the run last made progress, and when that was."""
+        n, since = 0, self.meta["created"]
+        for e in reversed(self.events()):
+            if e["kind"] in PROGRESS:
+                since = e["ts"]
+                break
+            if e["kind"] == "agent_started" and e.get("detail") == agent:
+                n += 1
+        return n, since
+
+    # the state machine -------------------------------------------------------
+    def next(self) -> dict:
+        cfg = self.store.config()
+
+        def step(stage, action, **kw):
+            return {"run": self.id, "stage": stage, "action": action, "worktree": str(self.wt),
+                    "base_sha": self.meta["base_sha"], **kw}
+
+        def gate(stage, key, why, **kw):
+            return step(stage, "human", needs_human=True, why=why, gate_key=key,
+                        approval_command=f"/factory:approve {self.id} {key[:8]}", **kw)
+
+        def stalled(stage, agents):
+            for a in agents:
+                n, since = self.attempts(a)
+                if n >= cfg["max_agent_attempts"]:
+                    key = sha(f"stalled\0{a}\0{since}")
+                    return gate("stalled", key, f"{a.split(':')[-1]} started {n} times without submitting anything; "
+                                "read its last output, then approve to let it try again, or cancel",
+                                stalled_stage=stage, agent=a)
+            return None
+
+        def agent(stage, name, **kw):
+            s = step(stage, "agent", agent=name, **kw)
+            s["prompt"] = self.prompt(s)
+            return stalled(stage, [name]) or s
+
+        def agents(stage, names, **kw):
+            s = step(stage, "agents", agents=names, **kw)
+            s["prompt"] = self.prompt(s)
+            return stalled(stage, names) or s
+
+        if self.meta.get("cancelled"):
+            return step("cancelled", "stop")
+        pr = self.data("pr.json")
+        if pr and pr.get("merged"):
+            return step("done", "stop", pr=pr)
+        if not self.wt.exists():
+            return step("blocked", "human", needs_human=True, why=f"worktree is missing: {self.wt}")
+
+        # 1. discovery and the second round of user input
+        if self.text("discovery.md") is None:
+            return agent("discovery", "factory:analyst")
+        questions = self.questions()
+        if questions and self.text("answers.md") is None:
+            return step("awaiting_input", "ask_user", needs_human=True, questions=questions,
+                        why=f"{len(questions)} question(s) from discovery")
+
+        # 2. spec and independent plan review
+        spec_hash = self.spec_hash()
+        if spec_hash is None:
+            return agent("spec", "factory:planner")
+        reviews = self.data("plan-reviews.json", [])
+        mine = [v for v in reviews if v["spec_hash"] == spec_hash]
+        human_notes = self.open_feedback("plan", spec_hash)
+        approved_by_human = bool(self.approvals(("awaiting_plan_approval", "plan_stuck"), spec_hash))
+        if human_notes:
+            return agent("spec", "factory:planner", revise=True, human_feedback=human_notes)
+        if not mine:
+            return agent("plan_review", "factory:plan-reviewer", spec_hash=spec_hash[:8])
+        if mine[-1]["verdict"] != "approve" and not approved_by_human:
+            rounds = len({v["spec_hash"] for v in reviews if v["verdict"] != "approve"})
+            granted = len(self.approvals("plan_stuck"))
+            if rounds >= cfg["max_plan_rounds"] * (1 + granted):
+                return gate("plan_stuck", spec_hash, f"plan rejected {rounds} times; read the findings, "
+                            "then approve to override the reviewer, or give feedback", findings=mine[-1]["findings"])
+            return agent("spec", "factory:planner", revise=True, findings=mine[-1]["findings"])
+        if cfg["require_plan_approval"] and not approved_by_human:
+            return gate("awaiting_plan_approval", spec_hash, "plan passed agent review; waiting for you",
+                        acceptance_criteria=self.acceptance())
+
+        # 3. ticket, once the plan is settled
+        if cfg["tracker"]["provider"] != "none" and self.data("ticket.json") is None:
+            return step("ticket", "command", command=f"factory ticket {self.id}")
+
+        # 4. build
+        dirty = self.dirty()
+        head = self.head()
+        build = self.data("build.json") or {}
+        if build.get("spec_hash") != spec_hash or dirty:
+            return agent("build", "factory:builder",
+                         reason="finish, commit and report" if dirty else "implement the approved plan")
+        notes = self.open_feedback("code", head)
+        if notes:
+            return agent("build", "factory:builder", reason="address human feedback", human_feedback=notes)
+        if pr and pr["sha"] == head:
+            return gate("awaiting_merge", head, "PR is open; review and merge it yourself, then run "
+                        "`factory sync` or the approval command", pr=pr)
+
+        # 5. deterministic verification, then the review panel
+        rec = self.verification(head)
+        got = self.reviews_at(head)
+        dispute = self.approvals("disputed", head)
+        if rec and not rec["passed"] and dispute and at(dispute[-1]) > at(rec):
+            return step("verify", "command", command=f"factory verify {self.id}", rerun=True)
+        overridden = {r for r, v in got.items()
+                      if v["verdict"] != "approve" and dispute and at(dispute[-1]) > at(v)}
+        triage = self.triage()
+        missing = [r for r in triage["required"] if r not in got]
+        rejected = {r: v for r, v in got.items() if v["verdict"] != "approve" and r not in overridden}
+        failing = rec is not None and not rec["passed"]
+        if failing or (not missing and rejected):
+            evidence = at(rec) if failing else max(at(v) for v in rejected.values())
+            if build.get("sha") == head and at(build) > evidence:
+                what = "failing checks" if failing else "review findings"
+                return gate("disputed", head, f"the builder reported on {what} without a new commit; read the "
+                            "build report. Approve to " + ("re-run the checks (e.g. a flaky test)" if failing else
+                            "accept its reasoning and override the review") + ", or give feedback",
+                            findings=self._findings(rejected))
+            failed = self.failed_shas()
+            granted = len(self.approvals("fix_stuck"))
+            if len(failed) >= cfg["max_fix_rounds"] * (1 + granted):
+                return gate("fix_stuck", head, f"{len(failed)} commits failed verify or review; "
+                            "approve to allow more rounds, or cancel")
+            if failing:
+                return agent("build", "factory:builder", reason="fix failing verification",
+                             log=f"factory show {self.id} verify-log")
+            return agent("build", "factory:builder", reason="address review findings",
+                         findings=self._findings(rejected))
+        if rec is None:
+            return step("verify", "command", command=f"factory verify {self.id}")
+        if missing:
+            return agents("review", [f"factory:{r}-reviewer" for r in missing], sha=head[:12], triage=triage,
+                          acceptance_criteria=self.acceptance())
+        return step("pr", "command", command=f"factory pr {self.id}", sha=head[:12])
+
+    @staticmethod
+    def _findings(rejected: dict) -> list:
+        return [{"reviewer": r, **f} for r, v in rejected.items() for f in v["findings"]]
+
+    def prompt(self, s: dict) -> str:
+        """The exact prompt the orchestrator hands a subagent, so it never improvises one."""
+        body = {k: v for k, v in s.items() if k not in ("prompt", "action")}
+        return "\n".join([
+            f"Factory run `{self.id}`. Work only inside the worktree `{self.wt}`.",
+            "Your step, exactly as `factory next` decided it:",
+            "```json", json.dumps(body, indent=2), "```",
+            "Follow your agent instructions. Read inputs with `factory show`, submit with the factory CLI.",
+        ])
+
+    def approve(self, key: str, via: str):
+        with self.locked():
+            n = self.next()
+            if not n.get("approval_command"):
+                raise FactoryError(f"run {self.id} is not waiting for approval (stage: {n['stage']})")
+            stage, full = n["stage"], n["gate_key"]
+            if len(key) != 8 or not full.startswith(key):
+                raise FactoryError(f"stale or wrong code; current command is: {n['approval_command']}")
+            merged = False
+            if stage == "awaiting_merge":
+                pr = self.data("pr.json")
+                pr["merged"] = now()
+                write_json(self.art / "pr.json", pr)
+                merged = True
+            approvals = self.data("approvals.json", [])
+            approvals.append({"stage": stage, "key": full, "via": via, "ts": now(), "at": time.time()})
+            write_json(self.art / "approvals.json", approvals)
+        self.event("approved", f"{stage} by human via {via}")
+        if merged:
+            import tracker
+            tracker.on_merged(self)
+        return stage
+
+    def cancel(self, reason: str = ""):
+        self.update(cancelled=now(), cancel_reason=reason)
+        self.event("cancelled", reason)
+
+    # pull request ------------------------------------------------------------
+    def pr_title(self) -> str:
+        t = self.data("ticket.json") or {}
+        return f"{t['key']}: {self.meta['title']}" if t.get("key") else self.meta["title"]
+
+    def pr_body(self) -> str:
+        head = self.head()
+        plan = self.data("plan.json", {})
+        triage = self.triage()
+        ticket = self.data("ticket.json") or {}
+        lines = [self.text("pr-summary.md") or f"## {self.meta['title']}", ""]
+        if ticket.get("key"):
+            lines += [f"Ticket: [{ticket['key']}]({ticket.get('url', '')})", ""]
+        lines.append("## Acceptance criteria")
+        code = self.reviews_at(head).get("code", {})
+        status = {c["criterion"]: c for c in code.get("criteria", [])}
+        for c in plan.get("acceptance_criteria", []):
+            s = status.get(c)
+            lines.append(f"- [{'x' if s and s['status'] == 'met' else ' '}] {c}" + (f" ({s['evidence']})" if s else ""))
+        stat = self.diffstat()
+        lines += ["", f"## Factory evidence (commit `{head[:12]}`)", f"- Run: `{self.id}`",
+                  f"- Spec: `{self.spec_hash()[:8]}`",
+                  f"- Size: {stat['files']} files, +{stat['added']} / -{stat['removed']} in {stat['commits']} commits"]
+        for a in self.data("approvals.json", []):
+            lines.append(f"- Human approval: {a['stage']} at {a['ts']}")
+        rec = self.verification(head)
+        for r in rec["results"]:
+            lines.append(f"- Verify: `{r['cmd']}` exit {r['exit']} ({r['seconds']}s)")
+        dispute = self.approvals("disputed", head)
+        for name, v in self.reviews_at(head).items():
+            overridden = v["verdict"] != "approve" and dispute
+            minor = [f for f in v["findings"] if f["severity"] in ("minor", "nit") or overridden]
+            verdict = f"{v['verdict']}, overridden by a human" if overridden else v["verdict"]
+            lines.append(f"- {name} review: **{verdict}**. {v['summary']}")
+            lines += [f"  - {f['severity']}: {f['title']} ({f.get('file', '')})" for f in minor]
+        if "jvm" not in triage["required"]:
+            lines.append("- jvm review: skipped, no performance signals in the diff")
+        if triage["outside_plan"]:
+            lines.append("- Files changed outside the plan: " + ", ".join(triage["outside_plan"]))
+        return "\n".join(lines) + "\n"
+
+    def open_pr(self) -> dict:
+        n = self.next()
+        if n["stage"] != "pr":
+            raise FactoryError(f"gates not satisfied; run is at stage {n['stage']}")
+        cfg = self.store.config()["pr"]
+        head, existing = self.head(), self.data("pr.json")
+        body = self.art / "pr-body.md"
+        write_text(body, self.pr_body())
+        provider, url = cfg["provider"], (existing or {}).get("url")
+        if provider != "none":
+            git(["push", "-u", "origin", self.meta["branch"]], self.wt)
+        values = {"branch": self.meta["branch"], "base": self.meta["base"],
+                  "title": self.pr_title(), "body_file": str(body)}
+        if existing is None:
+            if provider == "github":
+                argv = ["gh", "pr", "create", "--head", values["branch"], "--base", values["base"],
+                        "--title", values["title"], "--body-file", values["body_file"]]
+                if cfg["draft"]:
+                    argv.append("--draft")
+                url = self._provider(argv)
+            elif provider == "command":
+                url = self._provider([a.format(**values) for a in cfg["command"]])
+            elif provider == "manual":
+                url = f"manual: open a PR for {values['branch']} using {body}"
+            else:
+                url = f"local branch {values['branch']}"
+        elif provider == "github":
+            # Keep one up-to-date description, plus a short note so reviewers see the new commit.
+            self._provider(["gh", "pr", "edit", values["branch"], "--body-file", values["body_file"]])
+            self._provider(["gh", "pr", "comment", values["branch"], "--body",
+                            f"Factory: updated to `{head[:12]}`. Checks and reviews passed again on this commit."])
+        rec = {"url": url, "sha": head, "opened": (existing or {}).get("opened", now()), "updated": now()}
+        write_json(self.art / "pr.json", rec)
+        self.event("pr", f"{'updated' if existing else 'opened'}: {url}")
+        import tracker
+        tracker.on_pr(self, rec, updated=existing is not None)
+        return rec
+
+    def _provider(self, argv) -> str:
+        try:
+            p = subprocess.run(argv, cwd=self.wt, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=120)
+        except FileNotFoundError:
+            raise FactoryError(f"{argv[0]} is not installed or not on PATH")
+        except subprocess.TimeoutExpired:
+            raise FactoryError(f"{argv[0]} did not answer within 2 minutes")
+        if p.returncode != 0:
+            raise FactoryError(f"{argv[0]} failed: {p.stderr.strip() or p.stdout.strip()}")
+        out = p.stdout.strip().splitlines()
+        return out[-1] if out else ""
+
+    def sync(self) -> bool:
+        """Ask the PR host whether the PR is merged. Never merges anything."""
+        pr = self.data("pr.json")
+        if not pr or pr.get("merged"):
+            return False
+        cfg = self.store.config()["pr"]
+        if cfg["status_command"]:
+            argv = [a.format(branch=self.meta["branch"]) for a in cfg["status_command"]]
+        elif cfg["provider"] == "github":
+            argv = ["gh", "pr", "view", self.meta["branch"], "--json", "state", "--jq", ".state"]
+        else:
+            return False
+        if self._provider(argv).strip().upper() != "MERGED":
+            return False
+        with self.locked():
+            pr["merged"] = now()
+            write_json(self.art / "pr.json", pr)
+        self.event("merged", "confirmed by PR host")
+        import tracker
+        tracker.on_merged(self)
+        return True
+
+    def clean(self):
+        """Remove a finished run's worktree. Its records stay for the audit trail."""
+        stage = self.next()["stage"]
+        if stage not in ("done", "cancelled"):
+            raise FactoryError(f"run is at {stage}; only merged or cancelled runs are cleaned up")
+        if self.wt.exists():
+            git(["worktree", "remove", str(self.wt)], self.store.main)
+        self.update(cleaned=now())
+        self.event("cleaned", str(self.wt))
+
+    def summary(self) -> dict:
+        n = self.next()
+        head = self.head() if self.wt.exists() else None
+        triage = stat = None
+        if head and head != self.meta["base_sha"]:
+            triage, stat = self.triage(), self.diffstat()
+        plan_reviews = self.data("plan-reviews.json", [])
+        events = self.events(limit=40)
+        return {
+            **{k: self.meta.get(k) for k in ("id", "title", "branch", "worktree", "epic", "item", "created")},
+            "next": n, "stage": n["stage"], "needs_human": bool(n.get("needs_human")),
+            "plan_review": plan_reviews[-1] if plan_reviews else None,
+            "verify": self.verification(head) if head else None,
+            "reviews": self.reviews_at(head) if head else {},
+            "triage": triage, "diffstat": stat, "pr": self.data("pr.json"),
+            "ticket": self.data("ticket.json") or ({"key": self.meta["ticket"], "pending": True} if self.meta.get("ticket") else None),
+            "events": events,
+            "active_agents": list(read_json(self.dir / "active.json", {}).values()),
+            "last_activity": max(filter(None, [events[-1]["ts"] if events else None,
+                                               (read_json(self.dir / "heartbeat.json") or {}).get("ts")]),
+                                 default=self.meta["created"]),
+            "artifacts": sorted(p.name for p in self.art.iterdir() if p.is_file()),
+        }
+
+
+def at(record: dict) -> float:
+    """Precise time a piece of evidence was recorded. Records from older versions count as earliest."""
+    return float((record or {}).get("at") or 0)
+
+
+def run_shell(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
+    """Run a verify command with a hard time limit that also kills its child processes."""
+    p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt")
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, PermissionError, AttributeError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.kill()
+        out, _ = p.communicate()
+        return 124, (out or "") + f"\n[factory: killed after {timeout}s; raise verify_timeout_seconds if this is expected]"
+
+
+# --------------------------------------------------------------------------- paths
+def path_matches(path: str, pattern: str) -> bool:
+    pattern = pattern.rstrip("/")
+    return path == pattern or path.startswith(pattern + "/") or fnmatch.fnmatch(path, pattern)
+
+
+def paths_overlap(a: list[str], b: list[str]) -> bool:
+    def prefix(p):
+        return re.split(r"[*?\[]", p)[0].rstrip("/")
+    for x in a:
+        for y in b:
+            px, py = prefix(x), prefix(y)
+            if not px or not py or px == py or px.startswith(py + "/") or py.startswith(px + "/"):
+                return True
+    return False
+
+
+# --------------------------------------------------------------------------- epics
+class Epic:
+    def __init__(self, store: Store, epic_id: str):
+        if not re.fullmatch(r"epic-[a-z0-9-]+", epic_id or ""):
+            raise FactoryError(f"invalid epic id: {epic_id!r}")
+        self.store, self.id = store, epic_id
+        self.dir = store.root / "epics" / epic_id
+        self.meta = read_json(self.dir / "epic.json")
+        if self.meta is None:
+            raise FactoryError(f"unknown epic: {epic_id}")
+
+    @classmethod
+    def create(cls, store: Store, title: str, intake: str) -> "Epic":
+        with store.lock("create"):
+            eid = store.new_id("epic", title)
+            d = store.root / "epics" / eid
+            write_json(d / "epic.json", {"id": eid, "title": title, "created": now(),
+                                         "plan": None, "approved": None, "runs": {}, "ticket": None})
+            write_text(d / "intake.md", intake.strip() + "\n")
+        return cls(store, eid)
+
+    @classmethod
+    def all(cls, store: Store):
+        base = store.root / "epics"
+        if not base.exists():
+            return []
+        return [cls(store, p.name) for p in sorted(base.iterdir()) if (p / "epic.json").exists()]
+
+    def save(self):
+        write_json(self.dir / "epic.json", self.meta)
+
+    def reload(self):
+        self.meta = read_json(self.dir / "epic.json")
+
+    def plan_hash(self):
+        return sha(json.dumps(self.meta["plan"], sort_keys=True)) if self.meta["plan"] else None
+
+    def submit_plan(self, raw: str):
+        plan = json.loads(raw)
+        items = plan.get("items") if isinstance(plan, dict) else None
+        if not items:
+            raise FactoryError("epic plan needs a non-empty items list")
+        keys = [i.get("key") for i in items]
+        if len(set(keys)) != len(keys) or not all(k and re.fullmatch(r"[a-z0-9-]+", k) for k in keys):
+            raise FactoryError("item keys must be unique, lower-case, digits and dashes")
+        for i in items:
+            for field in ("title", "description", "touches", "acceptance_criteria"):
+                if not i.get(field):
+                    raise FactoryError(f"item {i['key']} is missing {field}")
+            unknown = [d for d in i.setdefault("depends_on", []) if d not in keys]
+            if unknown:
+                raise FactoryError(f"item {i['key']} depends on unknown items {unknown}")
+        deps = {i["key"]: set(i["depends_on"]) for i in items}
+        done: set = set()
+        while len(done) < len(deps):
+            ready = [k for k, d in deps.items() if k not in done and d <= done]
+            if not ready:
+                raise FactoryError(f"dependency cycle among {sorted(set(deps) - done)}")
+            done.update(ready)
+        with self.store.lock(self.id):
+            self.reload()
+            for k, run_id in list(self.meta["runs"].items()):
+                if self.store.run(run_id).meta.get("cancelled"):
+                    del self.meta["runs"][k]      # a cancelled item may be re-planned
+            started = set(self.meta["runs"])
+            old = {i["key"]: i for i in (self.meta["plan"] or {}).get("items", [])}
+            new = {i["key"]: i for i in items}
+            for k in started:
+                if new.get(k) != old.get(k):
+                    raise FactoryError(f"item {k} has already started and cannot be changed or removed")
+            self.meta.update(plan=plan, approved=None)
+            self.save()
+
+    def approve(self, key: str, via: str):
+        h = self.plan_hash()
+        if not h or len(key) != 8 or not h.startswith(key):
+            raise FactoryError("stale or wrong code for this epic")
+        with self.store.lock(self.id):
+            self.reload()
+            self.meta["approved"] = {"hash": h, "via": via, "ts": now()}
+            self.save()
+        return "epic_plan"
+
+    def approved(self) -> bool:
+        return bool(self.meta["approved"]) and self.meta["approved"]["hash"] == self.plan_hash()
+
+    def items(self) -> list[dict]:
+        out, state = [], {}
+        plan = (self.meta["plan"] or {}).get("items", [])
+        for i in plan:
+            run_id = self.meta["runs"].get(i["key"])
+            st, stage, needs = "pending", None, False
+            if run_id:
+                n = self.store.run(run_id).next()
+                stage, needs = n["stage"], bool(n.get("needs_human"))
+                st = {"done": "merged", "cancelled": "cancelled", "awaiting_merge": "pr_open"}.get(stage, "active")
+            state[i["key"]] = st
+            out.append({**i, "run": run_id, "state": st, "stage": stage, "needs_human": needs})
+        busy = [i for i in out if i["state"] in ("active", "pr_open")]
+        for i in out:
+            if i["state"] != "pending":
+                continue
+            waiting = [d for d in i["depends_on"] if state[d] != "merged"]
+            clash = [b["key"] for b in busy if paths_overlap(i["touches"], b["touches"])]
+            if waiting:
+                i.update(state="waiting", blocked_by=waiting)
+            elif clash:
+                i.update(state="held", blocked_by=clash)
+            else:
+                i["state"] = "ready"
+        return out
+
+    def dispatch(self, limit=None, fetch=True) -> list:
+        """Create runs for ready items, respecting dependencies, file overlap and WIP limit."""
+        if not self.approved():
+            raise FactoryError(f"epic plan is not approved: /factory:approve {self.id} "
+                               f"{(self.plan_hash() or '????????')[:8]}")
+        cap = self.store.config()["epic"]["max_active"]
+        created = []
+        with self.store.lock(f"{self.id}-dispatch", timeout=120):
+            self.reload()
+            while True:
+                items = self.items()
+                active = sum(1 for i in items if i["state"] in ("active", "pr_open"))
+                ready = [i for i in items if i["state"] == "ready"]
+                if not ready or active >= cap or (limit and len(created) >= limit):
+                    return created
+                i = ready[0]
+                intake = "\n".join([
+                    f"# {i['title']}", "", i["description"], "", "## Acceptance criteria",
+                    *[f"- {c}" for c in i["acceptance_criteria"]], "", "## Expected to touch",
+                    *[f"- {p}" for p in i["touches"]], "", "## Epic context",
+                    f"Part of epic {self.id}: {self.meta['title']}.",
+                    self.meta["plan"].get("contracts", ""),
+                    "Items already merged: " + (", ".join(x["key"] for x in items if x["state"] == "merged") or "none"),
+                    "Stay inside this item. Other items are delivered by other runs.",
+                ])
+                run = self.store.create_run(i["title"], intake, epic=self.id, item=i["key"], fetch=fetch)
+                with self.store.lock(self.id):
+                    self.reload()
+                    self.meta["runs"][i["key"]] = run.id
+                    self.save()
+                created.append(run)
+
+    def summary(self) -> dict:
+        items = self.items()
+        merged = sum(1 for i in items if i["state"] == "merged")
+        h = self.plan_hash()
+        return {"id": self.id, "title": self.meta["title"], "items": items, "merged": merged,
+                "total": len(items), "approved": self.approved(), "ticket": self.meta.get("ticket"),
+                "approval_command": f"/factory:approve {self.id} {h[:8]}" if h and not self.approved() else None,
+                "contracts": (self.meta["plan"] or {}).get("contracts", "")}
+
+
+def approve_any(store: Store, target: str, key: str, via: str) -> str:
+    if target.startswith("epic-") and (store.root / "epics" / target).exists():
+        return Epic(store, target).approve(key, via)
+    return store.run(target).approve(key, via)
+
+
+def launch_command(run: Run) -> list[str]:
+    return ["claude", "--bg", "--name", f"factory-{run.id}", f"/factory:run {run.id}"]

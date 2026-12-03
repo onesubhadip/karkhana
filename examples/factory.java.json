@@ -1,0 +1,43 @@
+{
+  "base_branch": "main",
+  "verify": [
+    "./gradlew --no-daemon check"
+  ],
+  "verify_timeout_seconds": 1800,
+  "require_plan_approval": true,
+  "max_plan_rounds": 3,
+  "max_fix_rounds": 3,
+  "max_agent_attempts": 3,
+  "jvm_review": {
+    "path_globs": [
+      "*/pricing/*",
+      "*/marketdata/*",
+      "*/orderbook/*"
+    ]
+  },
+  "pr": {
+    "provider": "command",
+    "command": ["./scripts/open-pr.sh", "{branch}", "{base}", "{title}", "{body_file}"],
+    "status_command": ["./scripts/pr-state.sh", "{branch}"]
+  },
+  "tracker": {
+    "provider": "jira",
+    "required": true,
+    "jira": {
+      "base_url": "https://yourco.atlassian.net",
+      "project": "PRICE",
+      "issue_type": "Story",
+      "epic_issue_type": "Epic",
+      "labels": ["factory"],
+      "api_version": "3",
+      "transitions": {
+        "started": "In Progress",
+        "pr_open": "In Review",
+        "merged": "Done"
+      }
+    }
+  },
+  "epic": {
+    "max_active": 3
+  }
+}

@@ -1,0 +1,196 @@
+# karkhana: a software factory for Claude Code
+
+A Claude Code plugin that takes a feature from request to a reviewed pull request and a Jira ticket: discovery, spec, independent plan review, your approval, build, verification, a review panel, then a draft PR that waits for people. Many factories run in parallel, epics split into several runs, and a live board shows all of it.
+
+## How it works
+
+```
+you: /factory:run "..."                                   orchestrator = your session
+        |
+   analyst --(questions with options)--> YOU answer
+        |
+   planner <----------------- changes requested ---+
+        |                                          |
+   plan-reviewer ----------------------------------+      max 3 rounds, then you
+        |
+   YOU approve the plan        /factory:approve <run> <code>
+        |
+   factory ticket  ->  Jira issue created or linked, moved to In Progress
+        |
+   builder <------------------------------------------+
+        |                                             |
+   factory verify (your real build, run by code)  ----+   max 3 rounds, then you
+        |                                             |
+   code + security + jvm* reviewers, in parallel  ----+   builder may dispute: you decide
+        |
+   factory pr  ->  draft PR, ticket In Review  ->  HUMANS review and merge  ->  ticket Done
+
+   * jvm review only when the diff or the plan calls for it
+```
+
+### The decisions that matter
+
+| Decision | Why |
+|---|---|
+| `factory next` decides the next step, not the model | Stages are derived from recorded evidence, so a dead session resumes correctly and no step can be skipped by persuasion. The orchestrator can run on a cheap model because it only follows instructions. |
+| Each agent step carries its exact prompt | The orchestrator passes `prompt` verbatim. It never paraphrases or adds opinions. |
+| Handoffs are files, not chat | Subagents start with no history, read artifacts with `factory show` and submit through the CLI. |
+| The CLI enforces a quality floor | A spec without Goal, Non-goals, Design, Tasks and Test plan is refused. A blocker without a failure scenario is refused. The code reviewer must give evidence for every acceptance criterion before it can approve. |
+| Approvals bind to a hash, reviews bind to a commit | Edit the spec and its approval is void. Push a new commit and every review is stale. |
+| Verification is run by the CLI | "Tests pass" is an exit code with a time limit, not an agent's claim. |
+| No silent loops | An agent that keeps starting without submitting, or a builder that disputes findings without changing code, goes to you with the evidence. |
+| Reviewers cannot fix, the builder cannot review | Hooks restrict who can submit what, who can write where, and stop history rewrites. |
+| One factory = one git worktree + one session | Parallel runs never share a checkout. |
+| State lives in `<repo>/.git/factory/` | Shared by all worktrees, never committed. `events.jsonl` per run is an audit trail. |
+
+## Install
+
+Needs git, Python 3.9+ as `python3`, a recent Claude Code, and `gh` if you use GitHub.
+
+```
+/plugin marketplace add /absolute/path/to/karkhana
+/plugin install factory@factory-local
+```
+
+Install it (rather than only `--plugin-dir`) so background sessions load it too. Then, in your repository:
+
+```
+/factory:init
+```
+
+It writes `.claude/factory.json`, proposes verification commands from your build and CI, sets up pull requests and Jira, and runs `factory doctor`. Merge `examples/settings.json` into committed or user settings so factories are not stopped by permission prompts.
+
+## Use
+
+| Command | Does |
+|---|---|
+| `/factory:run <description>` | Start a feature. Mention a ticket key (`PRICE-123`) to link that ticket instead of creating one. |
+| `/factory:run <run-id>` | Resume a run. |
+| `/factory:approve <id> <code>` | Pass a human gate. Only you can type this. |
+| `/factory:epic <description>` | Split a big feature; `/factory:epic <epic-id>` dispatches ready items. |
+| `/factory:status` | What is running and what waits on you. |
+| `/factory:dashboard` | The live board on http://127.0.0.1:8787 |
+
+To change a plan, reply with what you want instead of approving. After the build, reply with changes to the code the same way; for PR comments, `/factory:run <run-id>` and ask it to address them.
+
+From a terminal (`factory` is `<plugin folder>/bin/factory`): `factory doctor` checks the setup, `factory status` lists runs, `factory cancel <run> --reason "..."` stops one, `factory clean <run>` removes a finished run's worktree.
+
+### Parallel factories
+
+```
+echo "Add throttling to RFQ auto-quotes ..." | factory new --title "rfq throttling" --launch
+echo "Expose accrued interest on the blotter ..." | factory new --title "accrued interest" --ticket PRICE-88 --launch
+claude agents          # attach to whichever needs input
+```
+
+`--launch` runs `claude --bg "/factory:run <id>"` inside the run's worktree; if that fails it prints the command to run yourself. Keep parallelism at what you can review: two or three is a sensible start.
+
+## Jira
+
+Set in `.claude/factory.json`:
+
+```json
+"tracker": {
+  "provider": "jira",
+  "required": true,
+  "jira": {
+    "base_url": "https://yourco.atlassian.net",
+    "project": "PRICE",
+    "issue_type": "Story",
+    "epic_issue_type": "Epic",
+    "labels": ["factory"],
+    "api_version": "3",
+    "transitions": { "started": "In Progress", "pr_open": "In Review", "merged": "Done" }
+  }
+}
+```
+
+Credentials come from the environment of the shell that starts Claude Code, never from a file: `JIRA_EMAIL` and `JIRA_API_TOKEN` for Jira Cloud, or `JIRA_PAT` with `"api_version": "2"` for Data Center.
+
+| When | What happens |
+|---|---|
+| Plan approved | A story is created with the spec's goal and the acceptance criteria, or the ticket you named is linked and gets a comment. It moves to `started`. |
+| Epic item starts | The epic gets one Jira epic, created once; each item's story is its child. |
+| PR opened | PR title starts with the key; the ticket gets the PR link and moves to `pr_open`. |
+| PR updated | A short comment with the new commit. |
+| Merged | Comment, then `merged`. |
+
+Transition names match either the transition or its target status, case-insensitively. With `"required": true` a run waits until its ticket exists; with `false` a tracker outage is recorded and the run carries on. Comments and transitions after creation are always best effort and show up in the run's activity. For another tracker use `"provider": "command"` with your own scripts (see `lib/tracker.py`).
+
+## The board
+
+`/factory:dashboard`, or `factory dashboard --repo /path/a --repo /path/b` for several repositories.
+
+The line across the top is the factory: one station per stage, each run a small piece riding the belt. Circles are agents, diamonds are your decisions. The belt moves only while something is working; a station glows amber when a run there needs you and red when one is stuck. When a run advances, its piece glides to the next station.
+
+| View | For |
+|---|---|
+| **Floor** (`1`) | Columns under each station. Cards show the gate track, what the agent is doing right now, diff size, rework count, ticket and a one-click copy of the approval command. |
+| **Runs** (`2`) | One row per run with a ribbon of the time spent in each stage, amber for time waiting on people. Sort by attention, age, time in step or size. |
+| **Inbox** (`3`) | Only the decisions: questions with the recommended option, plan acceptance criteria, findings, and the command to copy. |
+
+Also: `/` or `⌘K` to find any run, ticket or action; `n` for the next thing that needs you; `a` for activity across all factories; `?` for shortcuts. A run's drawer has its gates, acceptance criteria with the reviewer's evidence, findings, activity and every document. The tab title and icon change when something needs you, and desktop notifications are one click away. Links like `#view=inbox&open=card:0:<run-id>` reopen a view.
+
+- **Read-only on purpose.** There is no approve button: anything the page could click, a process on your machine could call.
+- **Derived from the same records as the gates**, so it cannot show an approval the state machine does not recognise.
+- **Live** over server-sent events. Activity lines hold a file name, a tool description or a program name, never full commands.
+- **Nothing is fetched from outside.** Preact and htm, and IBM Plex Sans, are vendored in `lib/web/vendor` with their licences. No npm or build step.
+
+To watch it move without spending tokens: `python3 tests/demo.py`, then open http://127.0.0.1:8790. `python3 tests/demo.py --record board.html` writes the same story as one self-contained page.
+
+## Epics
+
+An epic is a dependency graph of ordinary runs, each with its own spec, reviews, ticket and PR.
+
+1. `epic-planner` proposes items: contracts first, each safe to merge alone, with `depends_on` and `touches`. You approve the split.
+2. An item is **ready** when its dependencies are **merged** and no active item touches the same paths. At most `epic.max_active` (3) are open at once, counting PRs awaiting review.
+3. Each item is specced **only when dispatched**, against the main branch as it is then.
+4. After merges, `/factory:epic <epic-id>` syncs and offers the next items.
+5. The last item verifies the whole flow and removes scaffolding or flags.
+
+## Configuration: `.claude/factory.json`
+
+See `examples/factory.java.json`. The file is validated on every use and `factory doctor` explains any problem.
+
+| Key | Meaning |
+|---|---|
+| `verify` | Commands that must exit 0. Put static analysis, ArchUnit, allocation tests or a JMH smoke check here. |
+| `verify_timeout_seconds` | Hard limit per command, child processes included (default 1800). |
+| `require_plan_approval` | Leave on until you trust the plan reviewer. |
+| `max_plan_rounds`, `max_fix_rounds` | Rejections before the run asks you (3 each). |
+| `max_agent_attempts` | Starts of one agent without any submission before the run asks you (3). |
+| `jvm_review.path_globs` | Latency-critical modules. Concurrency, stream, off-heap and `BigDecimal` signals in added lines, or `needs_jvm_review` in the plan, also trigger it. |
+| `pr.provider` | `github` (uses `gh`), `command` (any host: your script gets `{branch} {base} {title} {body_file}` and prints the PR URL), `manual`, or `none` for a local trial. |
+| `pr.status_command` | Prints `MERGED` once merged; used by `factory sync`. Without it, the approval at the final gate marks a run merged. |
+| `tracker` | See [Jira](#jira). |
+
+The main checkout's copy of this file wins over a worktree's, and no factory agent may write it.
+
+## Models
+
+Agents pin their model and effort, so a cheap orchestrator session does not make the planners and reviewers cheap: the analyst runs on Sonnet, everything else on Opus, all at high effort. Change the `model` and `effort` lines in `agents/*.md` to trade cost for quality; the builder and analyst are the cheapest to move to Sonnet.
+
+## Limits, read before trusting it
+
+- **Hooks are guard rails, not a security boundary.** They match command text and file paths. A determined process could get round them, and a build step executes repository code. Keep branch protection, required human approvals and CI on the server.
+- `factory approve` refuses to run without a terminal, which stops agents' shells; it does not stop deliberate circumvention.
+- The orchestrator session may write only to `.factory-work/` inside a run's worktree. Edit a run's code yourself in your editor, not in that session.
+- Tested (`python3 tests/test_factory.py`, 41 tests): the state machine, every gate, disputes and stalls, the quality contracts, hook rules, Jira against a fake server, epics, board data and the dashboard server. The board was driven in headless Chrome against the live demo, in both themes and at phone width. **Not tested: a full run with live agents**, a real Jira site, a real `gh` or Bitbucket PR, `--bg` launch, or Windows.
+- On Windows, if `python3` is not on PATH, change `hooks/hooks.json`.
+- If your organisation manages Claude Code, plugins, hooks or background sessions may be restricted. With sandboxing on, writes to `.git/factory` may need allowing.
+
+## First trial
+
+A throwaway repository with `"pr": {"provider": "none"}` and no tracker, one small feature, the board open. Then a real repository with one low-risk ticket and Jira on. Then two in parallel. Epics last.
+
+## Layout
+
+```
+.claude-plugin/  plugin.json, marketplace.json
+agents/          analyst planner plan-reviewer builder code-reviewer security-reviewer jvm-reviewer epic-planner
+skills/          run approve epic status dashboard init
+hooks/           hooks.json
+lib/             factorylib.py (state machine) tracker.py (Jira) cli.py hooks.py board.py dashboard.py web/
+bin/factory      CLI, on PATH inside Claude Code while the plugin is enabled
+tests/           end-to-end tests with simulated agents and a fake Jira, and demo.py
+```

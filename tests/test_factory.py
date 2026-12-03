@@ -1,0 +1,774 @@
+"""End-to-end tests of gates, hooks, epics and dashboard against real temporary git repos.
+
+Agents are simulated by calling the same CLI they use. Run: python3 tests/test_factory.py
+"""
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+import board  # noqa: E402
+import factorylib as fl  # noqa: E402
+
+CLI = [sys.executable, str(ROOT / "bin" / "factory")]
+HOOK = [sys.executable, str(ROOT / "lib" / "hooks.py")]
+PLAN = {"touched_paths": ["src/"], "acceptance_criteria": ["it works"]}
+SPEC = "# Spec\n## Goal\nx\n## Non-goals\nx\n## Design\nx\n## Tasks\n1. x\n## Test plan\nx\n"
+REPORT = "## Changes\nbuilt\n## Tests run\n./gradlew test: ok\n"
+OK = {"verdict": "approve", "summary": "fine", "findings": []}
+BAD = {"verdict": "changes_requested", "summary": "no",
+       "findings": [{"severity": "major", "title": "bug", "detail": "null input -> NPE"}]}
+
+
+def verdict_for(reviewer, v, n_criteria=1):
+    """The code reviewer must account for every acceptance criterion."""
+    if reviewer != "code" or "criteria" in v:
+        return v
+    status = "met" if v["verdict"] == "approve" else "unmet"
+    return {**v, "criteria": [{"status": status, "evidence": "ATest#works"}] * n_criteria}
+
+
+def sh(args, cwd, stdin=None, ok=True):
+    p = subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True)
+    if ok and p.returncode != 0:
+        raise AssertionError(f"{args} -> {p.returncode}\n{p.stdout}\n{p.stderr}")
+    return p
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name).resolve() / "repo"
+        self.repo.mkdir()
+        for c in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            sh(["git", *c], self.repo)
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "A.java").write_text("class A {}\n")
+        sh(["git", "add", "-A"], self.repo)
+        sh(["git", "commit", "-qm", "init"], self.repo)
+        self.f("init")
+        self.configure(verify=["test ! -f src/broken"], pr={"provider": "none"})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def configure(self, **kw):
+        p = self.repo / ".claude" / "factory.json"
+        c = json.loads(p.read_text())
+        c.update(kw)
+        p.write_text(json.dumps(c))
+
+    def f(self, *args, cwd=None, stdin=None, ok=True):
+        return sh([*CLI, *args], cwd or self.repo, stdin, ok)
+
+    def new(self, title="add thing"):
+        d = json.loads(self.f("new", "--title", title, stdin="please add a thing").stdout)
+        return d["run"], Path(d["worktree"])
+
+    def nxt(self, run):
+        return json.loads(self.f("next", run).stdout)
+
+    def file(self, wt, name, data):
+        p = wt / ".factory-work" / name
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(data if isinstance(data, str) else json.dumps(data))
+        return str(p)
+
+    def spec(self, run, wt, text=SPEC, plan=PLAN):
+        self.f("submit", run, "spec", "--file", self.file(wt, "spec.md", text),
+               "--meta", self.file(wt, "plan.json", plan))
+
+    def plan_review(self, run, verdict=OK):
+        self.f("plan-review", run, self.nxt(run)["spec_hash"], stdin=json.dumps(verdict))
+
+    def discover(self, run, questions=()):
+        wt = Path(self.nxt(run)["worktree"])
+        self.f("submit", run, "discovery", "--file", self.file(wt, "d.md", "found"),
+               "--meta", self.file(wt, "q.json", list(questions)))
+
+    def human(self, command, cwd=None):
+        """What happens when the user types the approval command in Claude Code."""
+        ev = {"cwd": str(cwd or self.repo), "prompt": command, "hook_event_name": "UserPromptSubmit"}
+        return sh([*HOOK, "prompt"], self.repo, json.dumps(ev)).stdout
+
+    def commit(self, wt, path, body):
+        (wt / path).parent.mkdir(parents=True, exist_ok=True)
+        (wt / path).write_text(body)
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-qm", path], wt)
+
+    def report(self, run, wt):
+        self.f("submit", run, "build-report", "--file", self.file(wt, "b.md", REPORT))
+
+    def to_build(self, title="add thing"):
+        run, wt = self.new(title)
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("build", self.nxt(run)["stage"])
+        return run, wt
+
+    def review_all(self, run, verdicts=None):
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"], n)
+        for a in n["agents"]:
+            r = a.split(":")[1].split("-")[0]
+            self.f("review", run, r, n["sha"], stdin=json.dumps(verdict_for(r, (verdicts or {}).get(r, OK))))
+
+
+class Pipeline(Base):
+    def test_happy_path_with_every_gate(self):
+        run, wt = self.new()
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        self.discover(run, ["which desk?"])
+        self.assertEqual("awaiting_input", self.nxt(run)["stage"])
+        self.f("submit", run, "answers", stdin="rates desk")
+        self.spec(run, wt)
+        self.assertEqual("plan_review", self.nxt(run)["stage"])
+        self.assertNotEqual(0, self.f("pr", run, ok=False).returncode)
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_plan_approval", gate["stage"])
+        self.assertIn("block", self.human(f"/factory:approve {run} 00000000"))
+        self.human(gate["approval_command"])
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.assertEqual("build", self.nxt(run)["stage"], "commits without a report are not a finished build")
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual(["factory:code-reviewer", "factory:security-reviewer"], n["agents"])
+        self.review_all(run)
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.f("pr", run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_merge", gate["stage"])
+        body = self.f("show", run, "pr-body").stdout
+        for evidence in ("it works", "security review: **approve**", "Human approval", "jvm review: skipped"):
+            self.assertIn(evidence, body)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+
+    def test_changed_spec_loses_approval(self):
+        run, wt = self.to_build()
+        self.f("feedback", run, "plan", stdin="use the cache instead")
+        self.assertTrue(self.nxt(run)["revise"])
+        self.spec(run, wt, SPEC + "v2")
+        self.assertEqual("plan_review", self.nxt(run)["stage"])
+
+    def test_new_commit_makes_reviews_stale_and_failures_are_capped(self):
+        self.configure(max_fix_rounds=2)
+        run, wt = self.to_build()
+        for i in range(2):
+            self.commit(wt, f"src/C{i}.java", "class C {}\n")
+            self.report(run, wt)
+            self.f("verify", run)
+            self.review_all(run, {"security": BAD})
+            n = self.nxt(run)
+            if i == 0:
+                self.assertEqual(("build", "address review findings"), (n["stage"], n["reason"]))
+        self.assertEqual("fix_stuck", n["stage"])
+        self.human(n["approval_command"])
+        self.assertEqual("build", self.nxt(run)["stage"])
+        old = self.nxt(run)["base_sha"]
+        self.assertNotEqual(0, self.f("review", run, "code", old, stdin=json.dumps(OK), ok=False).returncode)
+
+    def test_failing_verification_returns_to_builder(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/broken", "x")
+        self.report(run, wt)
+        self.assertEqual(1, self.f("verify", run, ok=False).returncode)
+        self.assertEqual("fix failing verification", self.nxt(run)["reason"])
+
+    def test_jvm_reviewer_only_when_relevant(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/Hot.java", "class Hot { synchronized void onTick() {} }\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.assertIn("factory:jvm-reviewer", self.nxt(run)["agents"])
+
+    def test_verdicts_are_validated(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        h = self.nxt(run)["spec_hash"]
+        lie = {**BAD, "verdict": "approve"}
+        self.assertNotEqual(0, self.f("plan-review", run, h, stdin=json.dumps(lie), ok=False).returncode)
+
+    def test_repeated_plan_rejection_escalates(self):
+        self.configure(max_plan_rounds=2)
+        run, wt = self.new()
+        self.discover(run)
+        for i in range(2):
+            self.spec(run, wt, SPEC + f"v{i}")
+            self.plan_review(run, BAD)
+        self.assertEqual("plan_stuck", self.nxt(run)["stage"])
+
+    def test_parallel_runs_are_isolated(self):
+        a, wa = self.to_build("first feature")
+        b, wb = self.to_build("second feature")
+        self.assertNotEqual(wa, wb)
+        self.commit(wa, "src/OnlyA.java", "class OnlyA {}\n")
+        self.assertFalse((wb / "src" / "OnlyA.java").exists())
+        self.assertEqual("", sh(["git", "status", "--porcelain", "--untracked-files=no"], self.repo).stdout)
+        self.assertIn(a, self.f("status", cwd=wb).stdout)
+
+
+class Guard(Base):
+    def guard(self, cwd, tool, inp, agent=None):
+        ev = {"cwd": str(cwd), "tool_name": tool, "tool_input": inp, "hook_event_name": "PreToolUse"}
+        if agent:
+            ev["agent_type"] = agent
+        return sh([*HOOK, "guard"], self.repo, json.dumps(ev), ok=False).returncode
+
+    def test_rules(self):
+        run, wt = self.new()
+        deny = lambda *a, **k: self.assertEqual(2, self.guard(*a, **k), a)
+        allow = lambda *a, **k: self.assertEqual(0, self.guard(*a, **k), a)
+        bash = lambda c: {"command": c}
+        deny(wt, "Bash", bash(f"factory approve {run} 12345678"))
+        deny(self.repo, "Bash", bash(f"/x/bin/factory approve {run} 12345678"))
+        deny(self.repo, "CronCreate", {"prompt": f"/factory:approve {run} 12345678"})
+        deny(wt, "Bash", bash("git push origin HEAD"))
+        deny(wt, "Bash", bash("git -C . push"))
+        deny(wt, "Bash", bash("gh pr merge 4 --squash"))
+        allow(self.repo, "Bash", bash("git push origin main"))      # ordinary work is untouched
+        deny(wt, "Bash", bash(f"factory review {run} security abc12345"))
+        deny(wt, "Bash", bash(f"factory review {run} security abc12345"), agent="factory:builder")
+        allow(wt, "Bash", bash(f"factory review {run} security abc12345"), agent="factory:security-reviewer")
+        deny(wt, "Bash", bash(f"factory plan-review {run} abc12345"), agent="factory:planner")
+        allow(wt, "Bash", bash("cat > .factory-work/v.json <<'EOF'\n{\"detail\": \"never git push or factory approve\"}\nEOF"),
+              agent="factory:code-reviewer")
+        deny(wt, "Bash", bash("git commit -am x"), agent="factory:code-reviewer")
+        allow(wt, "Bash", bash("git commit -am x"), agent="factory:builder")
+        deny(wt, "Write", {"file_path": str(wt / "src/A.java")}, agent="factory:jvm-reviewer")
+        allow(wt, "Write", {"file_path": str(wt / ".factory-work/v.json")}, agent="factory:jvm-reviewer")
+        allow(wt, "Edit", {"file_path": str(wt / "src/A.java")}, agent="factory:builder")
+        deny(wt, "Write", {"file_path": str(self.repo / ".git/factory/runs/x/run.json")})
+        deny(wt, "Write", {"file_path": str(wt / ".claude/factory.json")}, agent="factory:builder")
+        deny(wt, "Bash", bash("echo {} > ../../../.git/factory/runs/x/artifacts/approvals.json"))
+        # holes found in review
+        deny(wt, "Write", {"file_path": str(self.repo / ".claude/factory.json")}, agent="factory:builder")
+        deny(wt, "Write", {"file_path": str(self.repo / "src/A.java")}, agent="factory:builder")
+        deny(wt, "Bash", bash("sed -i '' s/true/false/ ../../../.claude/factory.json"), agent="factory:builder")
+        deny(wt, "Bash", bash("git commit --amend --no-edit"), agent="factory:builder")
+        deny(wt, "Bash", bash("git rebase -i main"), agent="factory:builder")
+        deny(wt, "Write", {"file_path": str(wt / "src/A.java")})              # orchestrator writes no code
+        allow(wt, "Write", {"file_path": str(wt / ".factory-work/pr-summary.md")})
+        allow(self.repo, "Write", {"file_path": str(self.repo / "src/A.java")})   # your own session elsewhere
+        allow(wt, "Bash", bash("cat .claude/factory.json"), agent="factory:plan-reviewer")
+
+
+class Epics(Base):
+    def item(self, key, deps=(), touches=None):
+        return {"key": key, "title": key, "description": "d", "depends_on": list(deps),
+                "touches": touches or [f"{key}/"], "acceptance_criteria": ["ok"]}
+
+    def epic(self, items):
+        e = json.loads(self.f("epic", "new", "--title", "big", stdin="epic").stdout)["epic"]
+        self.f("epic", "plan", e, stdin=json.dumps({"contracts": "c", "items": items}))
+        return e
+
+    def show(self, e):
+        return json.loads(self.f("epic", "show", e).stdout)
+
+    def test_cycle_rejected(self):
+        e = json.loads(self.f("epic", "new", "--title", "big", stdin="epic").stdout)["epic"]
+        bad = {"items": [self.item("a", ["b"]), self.item("b", ["a"])]}
+        self.assertIn("cycle", self.f("epic", "plan", e, stdin=json.dumps(bad), ok=False).stderr)
+
+    def test_dependencies_overlap_and_wip(self):
+        e = self.epic([self.item("api", touches=["api/"]), self.item("impl", ["api"]),
+                       self.item("docs"), self.item("api2", touches=["api/v2/"]),
+                       self.item("x"), self.item("y")])
+        self.assertNotEqual(0, self.f("epic", "dispatch", e, ok=False).returncode)
+        self.human(self.show(e)["approval_command"])
+        self.f("epic", "dispatch", e)
+        state = {i["key"]: i for i in self.show(e)["items"]}
+        self.assertEqual(["active", "waiting", "active", "held", "active", "ready"],
+                         [state[k]["state"] for k in ("api", "impl", "docs", "api2", "x", "y")])
+
+
+
+class Contracts(Base):
+    """The CLI enforces a quality floor, whatever model is writing."""
+
+    def test_spec_needs_its_sections(self):
+        run, wt = self.new()
+        self.discover(run)
+        p = self.f("submit", run, "spec", "--file", self.file(wt, "s.md", "# spec\njust do it"),
+                   "--meta", self.file(wt, "p.json", PLAN), ok=False)
+        self.assertNotEqual(0, p.returncode)
+        self.assertIn("Goal", p.stderr)
+        self.assertIn("Test plan", p.stderr)
+
+    def test_build_report_lists_tests(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        p = self.f("submit", run, "build-report", "--file", self.file(wt, "b.md", "built it"), ok=False)
+        self.assertIn("Tests run", p.stderr)
+
+    def test_code_review_accounts_for_every_criterion(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt, plan={**PLAN, "acceptance_criteria": ["a", "b"]})
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual(["a", "b"], n["acceptance_criteria"])
+        review = lambda v: self.f("review", run, "code", n["sha"], stdin=json.dumps(v), ok=False)
+        self.assertIn("criteria", review(OK).stderr)
+        half = {**OK, "criteria": [{"status": "met", "evidence": "T#a"}, {"status": "untested", "evidence": "none"}]}
+        self.assertIn("unmet or untested", review(half).stderr)
+        self.assertEqual(0, review(verdict_for("code", OK, 2)).returncode)
+
+    def test_serious_findings_need_a_scenario(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        vague = {"verdict": "changes_requested", "summary": "s", "findings": [{"severity": "blocker", "title": "bad"}]}
+        p = self.f("plan-review", run, self.nxt(run)["spec_hash"], stdin=json.dumps(vague), ok=False)
+        self.assertIn("failure scenario", p.stderr)
+
+    def test_questions_are_structured_for_the_user(self):
+        run, wt = self.new()
+        self.discover(run, [{"question": "Which desk?", "options": ["Rates", "FX"], "recommended": "Rates"}, "Old style?"])
+        n = self.nxt(run)
+        self.assertEqual("ask_user", n["action"])
+        self.assertEqual(["Rates", "FX"], n["questions"][0]["options"])
+        self.assertEqual("Old style?", n["questions"][1]["question"])
+
+    def test_agent_steps_carry_their_exact_prompt(self):
+        run, wt = self.new()
+        n = self.nxt(run)
+        self.assertIn(run, n["prompt"])
+        self.assertIn(str(wt), n["prompt"])
+
+
+class Escalation(Base):
+    def build_and_reject(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_all(run, {"security": BAD})
+        self.assertEqual("address review findings", self.nxt(run)["reason"])
+        return run, wt
+
+    def test_builder_dispute_goes_to_the_human(self):
+        run, wt = self.build_and_reject()
+        self.report(run, wt)                       # disputes, no new commit
+        n = self.nxt(run)
+        self.assertEqual(("disputed", "human"), (n["stage"], n["action"]))
+        self.assertEqual("bug", n["findings"][0]["title"])
+        self.human(n["approval_command"])
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.f("pr", run)
+        self.assertIn("overridden by a human", self.f("show", run, "pr-body").stdout)
+        _, g = Board.card(self, run)
+        self.assertEqual("overridden", g["security"])
+
+    def test_disputed_failing_checks_are_rerun_on_approval(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/broken", "x")
+        self.report(run, wt)
+        self.f("verify", run, ok=False)
+        self.report(run, wt)
+        n = self.nxt(run)
+        self.assertEqual("disputed", n["stage"])
+        self.human(n["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("verify", True), (n["stage"], n.get("rerun")))
+
+    def test_feedback_on_code_returns_to_builder(self):
+        run, wt = self.build_and_reject()
+        self.f("feedback", run, "code", stdin="keep the old API")
+        n = self.nxt(run)
+        self.assertEqual(["keep the old API"], n["human_feedback"])
+
+    def test_agent_that_never_submits_is_escalated(self):
+        run, wt = self.new()
+        ev = {"cwd": str(wt), "hook_event_name": "SubagentStart", "agent_type": "factory:analyst"}
+        for i in range(3):
+            self.assertEqual("agent", self.nxt(run)["action"])
+            sh([*HOOK, "track"], wt, json.dumps({**ev, "agent_id": f"a{i}"}))
+        n = self.nxt(run)
+        self.assertEqual(("stalled", "factory:analyst"), (n["stage"], n["agent"]))
+        self.human(n["approval_command"])
+        self.assertEqual(("discovery", "agent"), (self.nxt(run)["stage"], self.nxt(run)["action"]))
+
+
+class FakeJira:
+    """Just enough of the Jira REST API to check what the factory sends."""
+
+    def __init__(self, fail=None):
+        self.calls, self.n, self.fail = [], 0, fail
+        jira = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, body):
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def handle_any(self, method):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n)) if n else None
+                jira.calls.append((method, self.path, body, self.headers.get("Authorization")))
+                if jira.fail:
+                    return self.reply(jira.fail, {"errorMessages": ["nope"]})
+                if self.path.endswith("/issue"):
+                    jira.n += 1
+                    return self.reply(201, {"key": f"PRICE-{jira.n}"})
+                if self.path.endswith("/transitions") and method == "GET":
+                    return self.reply(200, {"transitions": [
+                        {"id": "11", "name": "Start", "to": {"name": "In Progress"}},
+                        {"id": "21", "name": "Send to review", "to": {"name": "In Review"}},
+                        {"id": "31", "name": "Done", "to": {"name": "Done"}}]})
+                if self.path.endswith("/myself"):
+                    return self.reply(200, {"displayName": "Factory Bot"})
+                return self.reply(204 if method == "POST" and "transitions" in self.path else 201, {})
+
+            def do_GET(self):
+                self.handle_any("GET")
+
+            def do_POST(self):
+                self.handle_any("POST")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def find(self, method, suffix):
+        return [c for c in self.calls if c[0] == method and c[1].endswith(suffix)]
+
+
+class Tracker(Base):
+    def setUp(self):
+        super().setUp()
+        self.env = {k: os.environ.get(k) for k in ("JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_BASE_URL")}
+        os.environ.update(JIRA_EMAIL="bot@example.com", JIRA_API_TOKEN="t0ken")
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        if getattr(self, "jira", None):
+            self.jira.close()
+        super().tearDown()
+
+    def use_jira(self, required=True, fail=None):
+        self.jira = FakeJira(fail)
+        self.configure(tracker={"provider": "jira", "required": required,
+                                "jira": {"base_url": self.jira.url, "project": "PRICE"}})
+
+    def test_ticket_created_after_approval_and_moved_with_the_pr(self):
+        self.use_jira()
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("ticket", f"factory ticket {run}"), (n["stage"], n["command"]))
+        self.f("ticket", run)
+        (_, _, body, auth), = self.jira.find("POST", "/rest/api/3/issue")
+        self.assertEqual("PRICE", body["fields"]["project"]["key"])
+        self.assertEqual("doc", body["fields"]["description"]["type"])
+        self.assertIn("it works", json.dumps(body["fields"]["description"]))
+        self.assertEqual(["factory"], body["fields"]["labels"])
+        self.assertTrue(auth.startswith("Basic "))
+        self.assertEqual({"transition": {"id": "11"}}, self.jira.find("POST", "/transitions")[0][2])
+        self.assertEqual("build", self.nxt(run)["stage"])
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_all(run)
+        self.f("pr", run)
+        self.assertTrue(self.f("show", run, "pr-body").stdout.count("PRICE-1"))
+        self.assertEqual({"transition": {"id": "21"}}, self.jira.find("POST", "/transitions")[-1][2])
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual({"transition": {"id": "31"}}, self.jira.find("POST", "/transitions")[-1][2])
+        self.assertEqual("PRICE-1", Board.card(self, run)[0]["ticket"]["key"])
+
+    def test_existing_ticket_is_linked_not_created(self):
+        self.use_jira()
+        d = json.loads(self.f("new", "--title", "linked", "--ticket", "PRICE-77", stdin="do it").stdout)
+        run, wt = d["run"], Path(d["worktree"])
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("PRICE-77", json.loads(self.f("ticket", run).stdout)["key"])
+        self.assertEqual([], self.jira.find("POST", "/rest/api/3/issue"))
+        self.assertEqual(1, len(self.jira.find("POST", "/issue/PRICE-77/comment")))
+
+    def test_required_tracker_blocks_and_optional_does_not(self):
+        self.use_jira(fail=401)
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        p = self.f("ticket", run, ok=False)
+        self.assertEqual(2, p.returncode)
+        self.assertIn("credentials", p.stderr)
+        self.assertEqual("ticket", self.nxt(run)["stage"])
+        self.configure(tracker={"provider": "jira", "required": False,
+                                "jira": {"base_url": self.jira.url, "project": "PRICE"}})
+        self.f("ticket", run)
+        self.assertEqual("build", self.nxt(run)["stage"])
+
+    def test_missing_credentials_are_explained(self):
+        self.use_jira()
+        os.environ.pop("JIRA_API_TOKEN")
+        run, _ = self.to_ticket()
+        self.assertIn("JIRA_API_TOKEN", self.f("ticket", run, ok=False).stderr)
+
+    def to_ticket(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        return run, wt
+
+    def test_epic_items_share_one_epic_ticket(self):
+        self.use_jira()
+        item = lambda k: {"key": k, "title": k, "description": "d", "depends_on": [], "touches": [f"{k}/"],
+                          "acceptance_criteria": ["ok"]}
+        e = json.loads(self.f("epic", "new", "--title", "big", stdin="epic").stdout)["epic"]
+        self.f("epic", "plan", e, stdin=json.dumps({"items": [item("a"), item("b")]}))
+        self.human(json.loads(self.f("epic", "show", e).stdout)["approval_command"])
+        self.f("epic", "dispatch", e)
+        for run in fl.Store(str(self.repo)).runs():
+            wt = run.wt
+            self.discover(run.id)
+            self.spec(run.id, wt)
+            self.plan_review(run.id)
+            self.human(self.nxt(run.id)["approval_command"])
+            self.f("ticket", run.id)
+        issues = [c[2]["fields"] for c in self.jira.find("POST", "/rest/api/3/issue")]
+        self.assertEqual(["Epic", "Story", "Story"], [f["issuetype"]["name"] for f in issues])
+        self.assertEqual([None, "PRICE-1", "PRICE-1"], [f.get("parent", {}).get("key") for f in issues])
+
+    def test_doctor_reports_tracker_and_config(self):
+        self.use_jira()
+        p = self.f("doctor", ok=False)
+        self.assertIn("signed in as Factory Bot", p.stdout)
+        self.configure(max_fix_rounds=0)
+        p = self.f("doctor", ok=False)
+        self.assertEqual(1, p.returncode)
+        self.assertIn("max_fix_rounds", p.stdout)
+
+
+class Robustness(Base):
+    def test_dead_holders_lock_is_broken(self):
+        store = fl.Store(str(self.repo))
+        lock = store.root / "locks" / "create.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        lock.write_text(f"{dead.pid} 0")
+        run, _ = self.new()
+        self.assertTrue(run)
+
+    def test_lock_is_reentrant(self):
+        store = fl.Store(str(self.repo))
+        with store.lock("x"), store.lock("x"):
+            pass
+        self.assertFalse((store.root / "locks" / "x.lock").exists())
+
+    def test_verify_is_time_limited(self):
+        self.configure(verify=["sleep 30"], verify_timeout_seconds=1)
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        started = time.time()
+        self.f("verify", run, ok=False)
+        self.assertLess(time.time() - started, 15)
+        self.assertIn("killed after 1s", self.f("show", run, "verify-log").stdout)
+
+    def test_approve_needs_a_terminal(self):
+        run, wt = self.new()
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        code = self.nxt(run)["approval_command"].split()[-1]
+        p = self.f("approve", run, code, ok=False)
+        self.assertIn("your own terminal", p.stderr)
+        self.assertEqual("awaiting_plan_approval", self.nxt(run)["stage"])
+
+    def test_invalid_config_is_explained(self):
+        self.configure(pr={"provider": "gitlab"})
+        run_p = self.f("new", "--title", "x", stdin="y", ok=False)
+        self.assertIn("pr.provider", run_p.stderr)
+
+    def test_finished_runs_can_be_cleaned_up(self):
+        run, wt = self.new()
+        self.assertNotEqual(0, self.f("clean", run, ok=False).returncode)
+        self.f("cancel", run, "--reason", "not needed")
+        self.f("clean", run)
+        self.assertFalse(wt.exists())
+        self.assertEqual("cancelled", self.nxt(run)["stage"])
+
+class Board(Base):
+    def card(self, run):
+        c = board.describe(fl.Store(str(self.repo)).run(run))
+        return c, {g["key"]: g["state"] for g in c["gates"]}
+
+    def test_cards_follow_the_evidence(self):
+        run, wt = self.new()
+        c, g = self.card(run)
+        self.assertEqual(("discover", "queued"), (c["column"], c["state"]))
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        c, g = self.card(run)
+        self.assertEqual(("approval", "you", "passed", "waiting"),
+                         (c["column"], c["state"], g["plan_review"], g["plan_approval"]))
+        self.human(self.nxt(run)["approval_command"])
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        c, g = self.card(run)
+        self.assertEqual(("review", "passed", "passed", "pending", "skipped"),
+                         (c["column"], g["plan_approval"], g["verify"], g["code"], g["jvm"]))
+        self.spec(run, wt, SPEC + "a different spec")
+        c, g = self.card(run)
+        self.assertEqual(("plan", "pending", "pending", "pending"),
+                         (c["column"], g["plan_review"], g["plan_approval"], g["verify"]),
+                         "nothing earned by the old spec may still show as passed")
+
+    def test_rejected_review_moves_card_back_and_counts_it(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_all(run, {"security": BAD})
+        c, g = self.card(run)
+        self.assertEqual(("build", "failed", 1), (c["column"], g["security"], c["rework"]["fix"]))
+
+    def test_card_carries_size_and_timeline(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\nclass C {}\n")
+        self.report(run, wt)
+        c, _ = self.card(run)
+        self.assertEqual({"files": 1, "added": 2, "removed": 0, "commits": 1}, c["diffstat"])
+        cols = [s["column"] for s in c["timeline"]]
+        self.assertEqual("discover", cols[0])
+        self.assertEqual(c["column"], cols[-1])
+        self.assertIn("approval", cols)
+        self.assertEqual([{"text": "it works", "status": None, "evidence": None}], c["criteria"])
+
+    def test_running_checks_are_visible_then_cleared(self):
+        run, wt = self.to_build()
+        marker = fl.Store(str(self.repo)).run(run).dir / "verifying.json"
+        self.configure(verify=[f'test -f "{marker.as_posix()}"'])
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.assertEqual(0, self.f("verify", run).returncode)
+        self.assertEqual("passed", self.card(run)[1]["verify"])
+        self.assertFalse(marker.exists())
+
+    def test_activity_feed_never_records_command_arguments(self):
+        run, wt = self.new()
+        ev = {"cwd": str(wt), "hook_event_name": "PostToolUse", "tool_name": "Bash",
+              "agent_type": "factory:builder",
+              "tool_input": {"command": "TOKEN=hunter2 curl -H 'Authorization: s3cret' http://x"}}
+        sh([*HOOK, "track"], wt, json.dumps(ev))
+        c, _ = self.card(run)
+        self.assertEqual("ran curl", c["doing"]["text"])
+        self.assertEqual("working", c["state"])
+        self.assertNotIn("hunter2", json.dumps(c))
+        self.assertNotIn("s3cret", json.dumps(c))
+
+
+class Dashboard(Base):
+    @contextlib.contextmanager
+    def served(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        p = subprocess.Popen([*CLI, "dashboard", "--port", str(port)], cwd=self.repo,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            url = f"http://127.0.0.1:{port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for _ in range(50):
+                try:
+                    opener.open(url + "/api/state", timeout=5).read()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            yield url, opener
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_stream_pushes_changes(self):
+        run, _ = self.new()
+        with self.served() as (url, opener), opener.open(url + "/api/stream", timeout=20) as stream:
+            def event():
+                while True:
+                    line = stream.readline().decode()
+                    if line.startswith("data: "):
+                        return json.loads(line[6:])["repos"][0]["runs"][0]
+
+            self.assertEqual("discover", event()["column"])
+            self.discover(run)
+            for _ in range(5):
+                if event()["column"] == "plan":
+                    return
+            self.fail("the change was never pushed")
+
+    def test_page_assets_are_local_and_whitelisted(self):
+        with self.served() as (url, opener):
+            for path in ("/", "/app.js", "/app.css", "/vendor/preact-htm.js", "/fonts/plex-400.woff2"):
+                self.assertEqual(200, opener.open(url + path).status, path)
+            page = opener.open(url + "/").read().decode()
+            self.assertNotIn("http://", page)
+            self.assertNotIn("https://", page)
+            for path in ("/cli.py", "/vendor/../../cli.py", "/web/app.js"):
+                with self.assertRaises(urllib.error.HTTPError):
+                    opener.open(url + path)
+
+    def test_serves_state_and_refuses_foreign_hosts(self):
+        run, _ = self.new()
+        with self.served() as (url, opener):
+            state = json.load(opener.open(url + "/api/state"))
+            self.assertEqual(run, state["repos"][0]["runs"][0]["id"])
+            self.assertIn("thing", opener.open(f"{url}/api/artifact?repo=0&run={run}&name=intake.md").read().decode())
+            for req in (urllib.request.Request(url + "/api/state", headers={"Host": "evil.example"}),
+                        urllib.request.Request(f"{url}/api/artifact?run={run}&name=../run.json")):
+                with self.assertRaises(urllib.error.HTTPError):
+                    opener.open(req)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

@@ -1,0 +1,305 @@
+"""Simulated factories, so you can watch the board move without spending any tokens.
+
+    python3 tests/demo.py                      live board on http://127.0.0.1:8790/
+    python3 tests/demo.py --record board.html  the same story as one self-contained page
+
+Everything goes through the real CLI and hooks in a throwaway repository. Only the agents are faked.
+"""
+import argparse
+import base64
+import json
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+import test_factory as t
+
+sys.path.insert(0, str(t.ROOT / "lib"))
+import dashboard   # noqa: E402
+import factorylib as fl   # noqa: E402
+
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+SPEC = """# {title}
+
+## Goal
+Quotes respect a per-counterparty limit, and every rejection is visible downstream.
+
+## Non-goals
+- No change to how limits are edited; `limits.yml` stays the source.
+
+## Design
+- `NettingEngine` gets a per-counterparty limit, read from `limits.yml`
+- Rejected quotes are published to `rfq.rejected` with a reason
+
+## Tasks
+1. Load limits at start-up (`LimitsLoader`), with a test for a missing file.
+2. Check the limit in `QuotePolicy#accept`, test-first.
+3. Publish rejections to `rfq.rejected`.
+
+## Test plan
+`QuotePolicyTest` covers each acceptance criterion; the existing `RfqFlowIT` must keep passing.
+
+## Performance
+The hot path must stay **allocation free**. No locks on the quoting thread.
+"""
+TRACKER = "#!/bin/sh\nn=$(cat .jira-n 2>/dev/null || echo 140); n=$((n+1)); echo $n > .jira-n\necho PRICE-$n https://jira.example.com/browse/PRICE-$n\n"
+
+
+class Story(t.Base):
+    def runTest(self):
+        pass
+
+    def setUp(self):
+        super().setUp()
+        gradle = self.repo / "gradlew"
+        gradle.write_text("#!/bin/sh\nsleep ${DEMO_BUILD_SECONDS:-3}\ntest ! -f src/broken\n")
+        gradle.chmod(0o755)
+        t.sh(["git", "add", "-A"], self.repo)
+        t.sh(["git", "commit", "-qm", "build script"], self.repo)
+        origin = self.repo.parent / "origin.git"
+        t.sh(["git", "init", "-q", "--bare", "-b", "main", str(origin)], self.repo)
+        t.sh(["git", "remote", "add", "origin", str(origin)], self.repo)
+        t.sh(["git", "push", "-q", "-u", "origin", "main"], self.repo)
+        tracker = self.repo.parent / "jira.sh"
+        tracker.write_text(TRACKER)
+        tracker.chmod(0o755)
+        self.configure(verify=["./gradlew test"], pr={"provider": "manual"},
+                       tracker={"provider": "command", "command": {"create": [str(tracker), "{title}"]}})
+        self.wts = {}
+
+    # what Claude Code's hooks would report
+    def hook(self, run, event, agent, **kw):
+        ev = {"cwd": str(self.wts[run]), "hook_event_name": event, "agent_type": f"factory:{agent}",
+              "agent_id": f"{run}-{agent}", **kw}
+        t.sh([*t.HOOK, "track"], self.wts[run], json.dumps(ev))
+
+    def start(self, run, agent):
+        self.hook(run, "SubagentStart", agent)
+
+    def stop(self, run, agent):
+        self.hook(run, "SubagentStop", agent)
+
+    def tool(self, run, agent, tool, **inp):
+        self.hook(run, "PostToolUse", agent, tool_name=tool, tool_input=inp)
+
+    def feature(self, title):
+        run, wt = self.new(title)
+        self.wts[run] = wt
+        return run
+
+    def write_spec(self, run, title):
+        self.spec(run, self.wts[run], SPEC.format(title=title))
+
+    def ready_for_approval(self, run, title):
+        self.discover(run)
+        self.write_spec(run, title)
+        self.plan_review(run)
+
+    def approve_plan(self, run):
+        self.human(self.nxt(run)["approval_command"])
+        self.f("ticket", run)
+
+    def build(self, run, name, body):
+        self.commit(self.wts[run], f"src/{name}.java", body)
+        self.report(run, self.wts[run])
+
+    def verdict(self, run, who, verdict=t.OK):
+        self.stop(run, f"{who}-reviewer")
+        self.f("review", run, who, self.store().run(run).head()[:12], stdin=json.dumps(t.verdict_for(who, verdict)))
+
+    def store(self):
+        return fl.Store(str(self.repo))
+
+    def backdate(self, run, minutes):
+        shift = timedelta(minutes=minutes)
+
+        def older(m):
+            d = datetime.strptime(m.group(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) - shift
+            return d.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for p in self.store().run(run).dir.rglob("*.json*"):
+            p.write_text(STAMP.sub(older, p.read_text()))
+
+    def seed(self):
+        r = self.r = {}
+        r["merged"] = self.feature("Stop duplicate fills after a venue reconnect")
+        self.ready_for_approval(r["merged"], "Duplicate fills")
+        self.approve_plan(r["merged"])
+        self.build(r["merged"], "Dedup", "class Dedup {}\n")
+        self.f("verify", r["merged"])
+        self.review_all(r["merged"])
+        self.f("pr", r["merged"])
+        self.human(self.nxt(r["merged"])["approval_command"])
+        self.backdate(r["merged"], 190)
+
+        r["throttle"] = self.feature("Throttle RFQ auto-quoting per counterparty")
+        self.ready_for_approval(r["throttle"], "RFQ throttling")
+        self.approve_plan(r["throttle"])
+        self.build(r["throttle"], "Throttle", "class Throttle { synchronized void onQuote() {} }\n")
+        self.f("verify", r["throttle"])
+        self.backdate(r["throttle"], 14)
+        for who in ("code", "security", "jvm"):
+            self.start(r["throttle"], f"{who}-reviewer")
+
+        r["search"] = self.feature("Search every Kafka topic by trade ID")
+        self.ready_for_approval(r["search"], "Entity search")
+        self.backdate(r["search"], 26)
+
+        r["accrued"] = self.feature("Show accrued interest on the blotter")
+        self.discover(r["accrued"], [
+            {"question": "Which day-count convention applies?", "why": "Changes the accrual formula for every bond",
+             "options": ["From instrument reference data", "ACT/360 for all"], "recommended": "From instrument reference data"},
+            {"question": "Should matured positions show zero or be hidden?", "options": ["Show zero", "Hide them"],
+             "recommended": "Show zero"}])
+        self.backdate(r["accrued"], 41)
+
+        r["cache"] = self.feature("Cache day-count conventions in pricing")
+        self.ready_for_approval(r["cache"], "Day-count cache")
+        self.approve_plan(r["cache"])
+        self.backdate(r["cache"], 9)
+        self.start(r["cache"], "builder")
+        self.tool(r["cache"], "builder", "Edit", file_path="src/DayCountCache.java")
+
+        r["curves"] = self.feature("Stream curve updates to the trader screen")
+        self.discover(r["curves"])
+        self.backdate(r["curves"], 4)
+        self.start(r["curves"], "planner")
+        self.tool(r["curves"], "planner", "Read", file_path="src/CurvePublisher.java")
+
+        items = [
+            {"key": "contracts", "title": "Define netting messages", "touches": ["api/"], "depends_on": []},
+            {"key": "engine", "title": "Net settlements in the new engine", "touches": ["engine/"], "depends_on": ["contracts"]},
+            {"key": "report", "title": "Reconciliation report for netted trades", "touches": ["report/"], "depends_on": ["engine"]},
+            {"key": "flag", "title": "Feature flag for netting by desk", "touches": ["config/"], "depends_on": []},
+        ]
+        for i in items:
+            i.update(description=f"{i['title']}.", acceptance_criteria=["Behaviour is covered by tests"])
+        e = json.loads(self.f("epic", "new", "--title", "Move settlement netting to the new engine",
+                              stdin="netting").stdout)["epic"]
+        self.f("epic", "plan", e, stdin=json.dumps({"contracts": "Messages are additive only.", "items": items}))
+        self.human(json.loads(self.f("epic", "show", e).stdout)["approval_command"])
+        self.f("epic", "dispatch", e)
+        for run in self.store().runs():
+            if run.meta.get("item") == "contracts":
+                r["contracts"], self.wts[run.id] = run.id, run.wt
+        self.discover(r["contracts"])
+        self.start(r["contracts"], "planner")
+
+    def scenes(self):
+        """Each step is one thing happening in one factory."""
+        r = self.r
+        yield lambda: self.tool(r["cache"], "builder", "Bash", command="./gradlew test", description="Running the pricing tests")
+        yield lambda: self.verdict(r["throttle"], "code")
+        yield lambda: (self.verdict(r["throttle"], "security"), self.tool(r["throttle"], "jvm-reviewer", "Read", file_path="src/Throttle.java"))
+        yield lambda: (self.approve_plan(r["search"]), self.start(r["search"], "builder"),
+                       self.tool(r["search"], "builder", "Write", file_path="src/EntitySearch.java"))
+        yield lambda: self.verdict(r["throttle"], "jvm")
+        yield lambda: self.f("pr", r["throttle"])
+        yield lambda: (self.stop(r["cache"], "builder"), self.build(r["cache"], "DayCountCache", "class DayCountCache {}\n"))
+        yield "verify"
+        yield lambda: [self.start(r["cache"], f"{w}-reviewer") for w in ("code", "security")]
+        yield lambda: (self.f("submit", r["accrued"], "answers", stdin="From reference data. Show zero."),
+                       self.start(r["accrued"], "planner"))
+        yield lambda: (self.stop(r["curves"], "planner"), self.write_spec(r["curves"], "Curve streaming"),
+                       self.start(r["curves"], "plan-reviewer"))
+        yield lambda: (self.verdict(r["cache"], "code"), self.verdict(r["cache"], "security", {
+            "verdict": "changes_requested", "summary": "Cache key can be forged across desks.",
+            "findings": [{"severity": "major", "title": "Cache key omits the desk", "file": "src/DayCountCache.java",
+                          "line": 42, "detail": "Desk A warms the cache for EUR; desk B then reads desk A's convention.",
+                          "fix": "Key the cache by (desk, currency)."}]}))
+        yield lambda: (self.start(r["cache"], "builder"), self.tool(r["cache"], "builder", "Edit", file_path="src/DayCountCache.java"))
+        yield lambda: self.human(self.nxt(r["throttle"])["approval_command"])
+        yield lambda: (self.stop(r["curves"], "plan-reviewer"), self.plan_review(r["curves"]))
+        yield lambda: (self.stop(r["contracts"], "planner"), self.write_spec(r["contracts"], "Netting messages"),
+                       self.start(r["contracts"], "plan-reviewer"))
+
+    def verify_live(self, during=None):
+        th = threading.Thread(target=self.f, args=("verify", self.r["cache"]))
+        th.start()
+        marker = self.store().run(self.r["cache"]).dir / "verifying.json"
+        for _ in range(100):
+            if marker.exists():
+                break
+            time.sleep(0.05)
+        if during:
+            during()
+        th.join()
+
+
+def record(story, out):
+    snapshots = dashboard.Snapshots([story.store()])
+    frames, artifacts = [], {}
+    real = str(story.repo.parent)
+
+    def frame(hold=2800):
+        snapshots.cache.clear()
+        snap = snapshots.take()
+        snap["repos"][0]["name"] = "pricing-platform"
+        frames.append({"snap": json.loads(json.dumps(snap).replace(real + "/repo", "~/code/pricing-platform")),
+                       "hold": hold})
+        for run in story.store().runs():
+            for p in run.art.glob("*.[mj]*"):
+                artifacts[f"{run.id}/{p.name}"] = p.read_text().replace(real + "/repo", "~/code/pricing-platform")
+
+    story.seed()
+    frame(4500)
+    for scene in story.scenes():
+        if scene == "verify":
+            frame()
+            story.verify_live(during=frame)
+        else:
+            scene()
+        frame()
+    frames[-1]["hold"] = 8000
+
+    web = dashboard.WEB
+    css = (web / "app.css").read_text()
+    for w in (400, 500, 600):
+        font = base64.b64encode((web / "vendor" / f"plex-{w}.woff2").read_bytes()).decode()
+        css = css.replace(f"/fonts/plex-{w}.woff2", f"data:font/woff2;base64,{font}")
+    data = json.dumps({"frames": frames, "artifacts": artifacts}).replace("</", "<\\/")
+    scripts = [(web / "vendor" / "preact-htm.js").read_text(), f"window.FACTORY_REPLAY={data};",
+               (web / "app.js").read_text()]
+    page = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1"><title>Factory board</title>'
+            f'<style>{css}</style></head><body><div id="app"></div>'
+            + "".join(f"<script>{s}</script>" for s in scripts) + "</body></html>")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(page)
+    print(f"recorded {len(frames)} frames to {out} ({len(page) // 1024} KB)")
+
+
+def live(story, port, pace):
+    story.seed()
+    server = subprocess.Popen([*t.CLI, "dashboard", "--port", str(port)], cwd=story.repo)
+    try:
+        time.sleep(pace)
+        for scene in story.scenes():
+            if scene == "verify":
+                story.verify_live()
+            else:
+                scene()
+            time.sleep(pace)
+        print("story finished; the board stays up until Ctrl+C", flush=True)
+        server.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.kill()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--record", metavar="FILE")
+    ap.add_argument("--port", type=int, default=8790)
+    ap.add_argument("--pace", type=float, default=4.0)
+    a = ap.parse_args()
+    story = Story()
+    story.setUp()
+    try:
+        record(story, a.record) if a.record else live(story, a.port, a.pace)
+    finally:
+        story.tearDown()

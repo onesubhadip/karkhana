@@ -1,0 +1,273 @@
+"""Turns run evidence into what the board shows: column, state, gates, timeline and a readable feed.
+
+Read-only and derived entirely from the same records the state machine uses, so the
+board cannot claim an approval that the gates do not recognise.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+from datetime import datetime, timezone
+
+import factorylib as fl
+
+COLUMN = {
+    "discovery": "discover", "awaiting_input": "discover",
+    "spec": "plan", "plan_review": "plan",
+    "awaiting_plan_approval": "approval", "plan_stuck": "approval",
+    "ticket": "build", "build": "build", "blocked": "build",
+    "verify": "review", "review": "review", "fix_stuck": "review", "disputed": "review",
+    "pr": "pr", "awaiting_merge": "pr",
+    "done": "done", "cancelled": "done",
+}
+MILESTONES = {"created", "submitted", "plan_review", "approved", "verify", "review", "pr", "feedback",
+              "merged", "ticket"}
+ROLE = {"code": "Code", "security": "Security", "jvm": "JVM"}
+GATE_NAMES = {"awaiting_plan_approval": "the plan", "plan_stuck": "the plan, overriding the reviewer",
+              "fix_stuck": "more fix rounds", "awaiting_merge": "the merge", "stalled": "another attempt",
+              "disputed": "the builder's position"}
+SUBMITTED = {"discovery": "Discovery finished", "answers": "Your answers recorded", "spec": "Spec written",
+             "build-report": "Build finished", "pr-summary": "Pull request description written"}
+
+
+def age(ts: str | None) -> float:
+    if not ts:
+        return float("inf")
+    then = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - then).total_seconds()
+
+
+def activity(run: fl.Run, limit=40) -> list[dict]:
+    try:
+        lines = (run.dir / "activity.jsonl").read_text(encoding="utf-8").splitlines()[-limit:]
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in lines:
+        with contextlib.suppress(json.JSONDecodeError):
+            out.append(json.loads(line))
+    return out
+
+
+def sentence(event: dict) -> tuple[str, str] | None:
+    """(tone, text) for a recorded event, or None if the feed should skip it."""
+    kind, detail = event["kind"], event.get("detail", "")
+    if kind == "created":
+        return "info", "Run created"
+    if kind == "launched":
+        return "info", "Session started"
+    if kind == "submitted":
+        return "info", SUBMITTED.get(detail, detail)
+    if kind == "plan_review":
+        return ("good", "Plan review passed") if detail.startswith("approve") else ("bad", "Plan sent back")
+    if kind == "approved":
+        stage = detail.split(" ", 1)[0]
+        return "you", f"You approved {GATE_NAMES.get(stage, stage)}"
+    if kind == "verify":
+        return ("good", "Build checks passed") if detail.startswith("passed") else ("bad", "Build checks failed")
+    if kind == "review":
+        who, _, rest = detail.partition(": ")
+        who = ROLE.get(who, who)
+        return ("good", f"{who} review passed") if rest.startswith("approve") else ("bad", f"{who} review asked for changes")
+    if kind == "pr":
+        return "info", "Pull request " + detail.split(":", 1)[0]
+    if kind == "ticket":
+        return ("info", f"Ticket {detail}") if not detail.startswith("skipped") else ("bad", "Ticket skipped")
+    if kind == "ticket_moved":
+        return "info", f"Ticket moved: {detail}"
+    if kind == "ticket_error":
+        return "bad", f"Ticket problem: {detail[:140]}"
+    if kind == "feedback":
+        return "you", "You gave feedback"
+    if kind == "merged":
+        return "good", "Merged"
+    if kind == "cancelled":
+        return "bad", "Cancelled" + (f": {detail}" if detail else "")
+    if kind == "agent_started":
+        return "info", agent_name(detail) + " started"
+    return None
+
+
+def agent_name(agent: str) -> str:
+    return agent.split(":", 1)[-1].replace("-", " ").capitalize().replace("Jvm", "JVM")
+
+
+def feed(run: fl.Run) -> list[dict]:
+    out = []
+    for e in run.events(limit=80):
+        s = sentence(e)
+        if s:
+            out.append({"ts": e["ts"], "tone": s[0], "text": s[1]})
+    out += [{"ts": a["ts"], "tone": "tool", "text": f"{a['who']}: {a['text']}"} for a in activity(run)]
+    return sorted(out, key=lambda x: x["ts"])[-70:]
+
+
+def timeline(run: fl.Run, events: list[dict], column: str, questions: bool) -> list[dict]:
+    """Which column the run sat in, and for how long, replayed from its events."""
+    cfg = run.store.config()
+    segs: list[dict] = []
+
+    def enter(col, ts):
+        if segs and segs[-1]["column"] == col:
+            return
+        if segs:
+            segs[-1]["end"] = ts
+        segs.append({"column": col, "start": ts, "end": None})
+
+    for e in events:
+        k, d, ts = e["kind"], e.get("detail", ""), e["ts"]
+        if k == "created":
+            enter("discover", ts)
+        elif k == "submitted":
+            enter({"discovery": "discover" if questions else "plan", "answers": "plan", "spec": "plan",
+                   "build-report": "review"}.get(d, segs[-1]["column"] if segs else "discover"), ts)
+        elif k == "plan_review":
+            enter(("approval" if cfg["require_plan_approval"] else "build") if d.startswith("approve") else "plan", ts)
+        elif k == "approved":
+            stage = d.split(" ", 1)[0]
+            if stage in ("awaiting_plan_approval", "plan_stuck"):
+                enter("build", ts)
+            elif stage == "awaiting_merge":
+                enter("done", ts)
+        elif k == "agent_started" and d == "factory:builder":
+            enter("build", ts)
+        elif k == "agent_started" and d == "factory:planner":
+            enter("plan", ts)
+        elif k == "verify":
+            enter("review" if d.startswith("passed") else "build", ts)
+        elif k == "pr":
+            enter("pr", ts)
+        elif k == "feedback":
+            enter("plan" if d.startswith("plan") else "build", ts)
+        elif k in ("merged", "cancelled"):
+            enter("done", ts)
+    if segs and segs[-1]["column"] != column:
+        enter(column, fl.now())
+    if segs and segs[-1]["column"] == "done" and segs[-1]["end"] is None:
+        segs[-1]["end"] = segs[-1]["start"]
+    return segs
+
+
+def gates(run: fl.Run, s: dict) -> list[dict]:
+    cfg = run.store.config()
+    stage, active = s["stage"], set(s["active_agents"])
+    spec = run.spec_hash()
+    human = next((a for a in reversed(run.approvals(("awaiting_plan_approval", "plan_stuck"))) if a["key"] == spec),
+                 None) if spec else None
+    reviews = [v for v in run.data("plan-reviews.json", []) if v["spec_hash"] == spec]
+    last = reviews[-1] if reviews else None
+    built = bool(spec) and (run.data("build.json") or {}).get("spec_hash") == spec
+    pr = s["pr"] or {}
+    out = []
+
+    def gate(key, label, by, state, at=None, note=""):
+        out.append({"key": key, "label": label, "by": by, "state": state, "at": at, "note": note})
+
+    if last and last["verdict"] == "approve":
+        gate("plan_review", "Plan review", "agent", "passed", last["ts"], last["summary"])
+    elif last and human:
+        gate("plan_review", "Plan review", "agent", "overridden", last["ts"], "Rejected, then overridden by you")
+    elif last:
+        gate("plan_review", "Plan review", "agent", "failed", last["ts"], last["summary"])
+    else:
+        gate("plan_review", "Plan review", "agent", "running" if "plan-reviewer" in active else "pending")
+
+    if human:
+        gate("plan_approval", "Your approval", "you", "passed", human["ts"], "You approved this version of the spec")
+    elif stage in ("awaiting_plan_approval", "plan_stuck"):
+        gate("plan_approval", "Your approval", "you", "waiting", note="Waiting for you")
+    elif not cfg["require_plan_approval"]:
+        gate("plan_approval", "Your approval", "you", "skipped", note="Turned off in configuration")
+    else:
+        gate("plan_approval", "Your approval", "you", "pending")
+
+    if cfg["tracker"]["provider"] != "none":
+        t = run.data("ticket.json")
+        if t and t.get("key"):
+            gate("ticket", "Ticket", "check", "passed", t.get("ts"), f"{t['key']} {'linked' if t.get('linked') else 'created'}")
+        elif t:
+            gate("ticket", "Ticket", "check", "skipped", t.get("ts"), t.get("error", ""))
+        elif stage == "ticket" and any(e["kind"] == "ticket_error" for e in run.events(limit=5)):
+            gate("ticket", "Ticket", "check", "failed", note="The tracker refused or could not be reached")
+        else:
+            gate("ticket", "Ticket", "check", "pending")
+
+    rec = s["verify"] if built else None
+    if s["verifying"]:
+        gate("verify", "Build checks", "check", "running", s["verifying"]["since"], s["verifying"]["cmd"])
+    elif rec:
+        gate("verify", "Build checks", "check", "passed" if rec["passed"] else "failed", rec["ts"],
+             ", ".join(f"{r['cmd']} exit {r['exit']}" for r in rec["results"]))
+    else:
+        gate("verify", "Build checks", "check", "pending")
+
+    triage = s["triage"] if built else None
+    head = s["next"].get("gate_key") if stage == "disputed" else None
+    for key, label in (("code", "Code"), ("security", "Security"), ("jvm", "JVM")):
+        v = s["reviews"].get(key) if built else None
+        if v and v["verdict"] != "approve" and head is None and run.approvals("disputed", v["sha"]):
+            gate(key, label, "agent", "overridden", v["ts"], "Asked for changes; you accepted the builder's reasoning")
+        elif v:
+            gate(key, label, "agent", "passed" if v["verdict"] == "approve" else "failed", v["ts"], v["summary"])
+        elif f"{key}-reviewer" in active:
+            gate(key, label, "agent", "running")
+        elif triage and key not in triage["required"]:
+            gate(key, label, "agent", "skipped", note="Not needed: no performance signals in the diff")
+        else:
+            gate(key, label, "agent", "pending")
+
+    if pr.get("merged"):
+        gate("merge", "Merge", "you", "passed", pr["merged"], "Merged")
+    elif stage == "awaiting_merge":
+        gate("merge", "Merge", "you", "waiting", pr.get("updated"), "Pull request needs human review")
+    else:
+        gate("merge", "Merge", "you", "pending")
+    return out
+
+
+def criteria(run: fl.Run, s: dict) -> list[dict]:
+    code = s["reviews"].get("code") or {}
+    found = {c["criterion"]: c for c in code.get("criteria", [])}
+    return [{"text": c, "status": (found.get(c) or {}).get("status"), "evidence": (found.get(c) or {}).get("evidence")}
+            for c in run.acceptance()]
+
+
+def describe(run: fl.Run) -> dict:
+    s = run.summary()
+    beat = fl.read_json(run.dir / "heartbeat.json") or {}
+    verifying = fl.read_json(run.dir / "verifying.json")
+    s["verifying"] = verifying
+    stage = s["stage"]
+    events = run.events()
+    milestones = [e for e in events if e["kind"] in MILESTONES]
+    s["since"] = (milestones[-1] if milestones else {"ts": s["created"]})["ts"]
+    acts = activity(run)
+    s["doing"] = acts[-1] if acts else None
+
+    if stage in ("done", "cancelled"):
+        state = stage
+    elif stage in ("blocked", "plan_stuck", "fix_stuck", "stalled", "disputed"):
+        state = "stuck"
+    elif s["needs_human"]:
+        state = "you"
+    elif verifying or age(beat.get("ts")) < 120 or (s["active_agents"] and age(s["last_activity"]) < 900):
+        state = "working"
+    elif all(e["kind"] in ("created", "launched") for e in events):
+        state = "queued"
+    else:
+        state = "idle"
+    s["state"] = state
+    if state not in ("working", "you"):
+        s["active_agents"] = []         # a killed session leaves entries behind
+    column = COLUMN.get(stage) or COLUMN.get(s["next"].get("stalled_stage"), "build")
+    s["column"] = column
+    s["gates"] = gates(run, s)
+    plan_rounds = {v["spec_hash"] for v in run.data("plan-reviews.json", []) if v["verdict"] != "approve"}
+    s["rework"] = {"plan": len(plan_rounds), "fix": len(run.failed_shas())}
+    s["feed"] = feed(run)
+    s["acceptance"] = run.acceptance()
+    s["criteria"] = criteria(run, s)
+    s["timeline"] = timeline(run, events, column, bool(run.data("questions.json")))
+    s["merged_at"] = (s["pr"] or {}).get("merged")
+    s.pop("events", None)
+    return s

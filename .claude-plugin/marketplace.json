@@ -1,0 +1,11 @@
+{
+  "name": "factory-local",
+  "owner": { "name": "local" },
+  "plugins": [
+    {
+      "name": "factory",
+      "source": "./",
+      "description": "Software factory: request to reviewed pull request and Jira ticket, with a live board."
+    }
+  ]
+}
