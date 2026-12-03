@@ -896,6 +896,22 @@ class Board(Base):
         fl.write_json(path, {**meta, "lane": "quick", "follow_up": "parent-x"})
         self.assertEqual(("quick", "parent-x"), routed())
 
+    def test_reroute_reads_as_a_sentence(self):
+        run, _ = self.new()
+        r = fl.Store(str(self.repo)).run(run)
+        r.set_lane("quick", ["test"])
+        r.set_lane("full", ["risk path changed: hooks/x.sh"])
+        r.event("rerouted", "garbage")
+        r.event("rerouted", "")
+        r.event("rerouted", "quick -> full: " + "y" * 400)
+        texts = [e["text"] for e in self.card(run)[0]["feed"]]
+        for t in ("Moved to the quick lane: test", "Moved to the full lane: risk path changed: hooks/x.sh",
+                  "Lane changed: garbage", "Lane changed"):
+            self.assertIn(t, texts)
+        long = [t for t in texts if "yyyy" in t]
+        self.assertEqual(1, len(long), texts)
+        self.assertLessEqual(len(long[0]), 230)
+
 
 def assistant(mid, inp, out, read=0, write=0, text="ok"):
     """One transcript line as Claude Code writes it: one line per content block, same usage on each."""
@@ -1920,6 +1936,15 @@ class QuickLane(Base):
         self.assertEqual("done", self.nxt(run)["stage"])
         self.assertEqual("quick", self.meta(run)["lane"])
         self.assertEqual([], self.events(run, "rerouted"))
+
+    def test_quick_timeline_starts_at_build_and_reroute_moves_to_discover(self):
+        run, _ = self.new_quick()
+        r = self.store().run(run)
+        self.assertEqual("build", board.describe(r)["timeline"][0]["column"])
+        r.set_lane("full", ["x"])
+        c = board.describe(self.store().run(run))
+        self.assertEqual("discover", c["timeline"][-1]["column"])
+        self.assertEqual(self.events(run, "rerouted")[-1]["ts"], c["since"])
 
     def head(self, wt):
         return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
