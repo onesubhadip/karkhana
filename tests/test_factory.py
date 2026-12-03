@@ -2834,5 +2834,18 @@ class EndToEnd(Base):
                 self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
                 self.assertNotIn("merged", json.loads((self.art(run) / "pr.json").read_text()))
 
+class Release(unittest.TestCase):
+    def test_version_and_changelog(self):
+        self.assertEqual("2.2.0", json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"])
+        self.assertRegex((ROOT / "CHANGELOG.md").read_text(), r"(?m)^##\s+\[?2\.2\.0\b")
+        readme = (ROOT / "README.md").read_text()
+        for word in ("--quick", "--follow-up", "routing.quick_lane", "plan gates"):
+            self.assertIn(word, readme)
+        for stale in ("not yet acted on", "does not act on it yet"):
+            self.assertNotIn(stale, readme)
+        skill = (ROOT / "skills" / "run" / "SKILL.md").read_text()
+        for word in ("--quick", "--follow-up", "plan gates"):
+            self.assertIn(word, skill)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
