@@ -583,6 +583,15 @@ class Tracker(Base):
         self.assertEqual(["Epic", "Story", "Story"], [f["issuetype"]["name"] for f in issues])
         self.assertEqual([None, "PRICE-1", "PRICE-1"], [f.get("parent", {}).get("key") for f in issues])
 
+    def test_full_run_ticket_body_unchanged(self):
+        self.configure(tracker={"provider": "command", "command": {"create": ["echo", "PRICE-9 https://t.example/9"]}})
+        run, _ = self.to_ticket()
+        self.f("ticket", run)
+        body = (self.repo / ".git" / "factory" / "runs" / run / "artifacts" / "ticket-body.md").read_text()
+        self.assertEqual(f"x\n\n## Acceptance criteria\n- it works\n\n"
+                         f"Delivered by software factory run `{run}` on branch `factory/{run}`.\n"
+                         "The approved spec and every review are attached to the pull request.", body)
+
     def test_doctor_reports_tracker_and_config(self):
         self.use_jira()
         p = self.f("doctor", ok=False)
@@ -2155,12 +2164,12 @@ class FollowUp(Base):
     def meta(self, run):
         return json.loads((self.run_dir(run) / "run.json").read_text())
 
-    def done_run(self, title="parent thing"):
+    def done_run(self, title="parent thing", spec=SPEC):
         """A full run with one discovery question and its answer, driven to done."""
         run, wt = self.new(title)
         self.discover(run, ["which desk?"])
         self.f("submit", run, "answers", stdin="rates desk")
-        self.spec(run, wt)
+        self.spec(run, wt, spec)
         self.plan_review(run)
         self.human(self.nxt(run)["approval_command"])
         self.commit(wt, "src/B.java", "class B {}\n")
@@ -2307,6 +2316,17 @@ class FollowUp(Base):
             self.assertIn(f"- {c}", body)
         n = self.nxt(run)
         self.assertEqual(("build", self.REASON), (n["stage"], n["reason"]))
+
+    def test_follow_up_ticket_goal_is_the_request(self):
+        parent, _ = self.done_run(spec=SPEC.replace("## Goal\nx\n", "## Goal\nParent goal: greet users\n"))
+        self.configure(tracker={"provider": "command", "command": {"create": ["echo", "PRICE-9 https://t.example/9"]}})
+        run, _ = self.new_follow_up(parent)
+        self.f("ticket", run)
+        body = (self.run_dir(run) / "artifacts" / "ticket-body.md").read_text()
+        self.assertTrue(body.startswith(f"Follow-up to run `{parent}`.\n\nAlso log each greeting."), body)
+        self.assertNotIn("Parent goal", body)
+        for c in self.CRITERIA:
+            self.assertIn(f"- {c}", body)
 
     def test_follow_up_still_needs_verify_reviews_and_merge_gate(self):
         parent, _ = self.done_run()

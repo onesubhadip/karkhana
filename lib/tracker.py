@@ -199,8 +199,12 @@ def provider(store: fl.Store):
 
 # --------------------------------------------------------------------------- run hooks
 def description(run: fl.Run) -> str:
-    spec = run.text("spec.md") or ""
-    goal = section(spec, "goals?") or (run.text("intake.md") or "").strip()[:1500]
+    request = (run.text("intake.md") or "").strip()[:1500]
+    if run.follow_up:
+        # The spec is the parent's: its Goal describes work already merged, not this request.
+        goal = f"Follow-up to run `{run.follow_up}`.\n\n{request}"
+    else:
+        goal = section(run.text("spec.md") or "", "goals?") or request
     lines = [goal, "", "## Acceptance criteria", *[f"- {c}" for c in run.acceptance()], "",
              f"Delivered by software factory run `{run.id}` on branch `{run.meta['branch']}`.",
              "The approved spec and every review are attached to the pull request."]
