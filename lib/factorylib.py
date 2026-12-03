@@ -86,7 +86,8 @@ DEFAULT_CONFIG = {
                 "*.csproj", "packages.lock.json",
             ],
         },
-        # Reserved for routing; defined and validated, not used yet.
+        # Triage uses these to decide the security reviewer: a changed path matching path_globs, or an
+        # added line matching content_signals, calls for it.
         "security_review": {
             "path_globs": ["hooks/", "lib/hooks.py", ".claude/", ".github/", "auth/", "*/auth/*",
                            "*/security/*", "*/crypto/*"],
@@ -771,8 +772,21 @@ class Run:
             reasons.append("added lines match performance signals: " + ", ".join(hits[:4]))
         planned = self.data("plan.json", {}).get("touched_paths", [])
         drift = [f for f in files if not any(path_matches(f, p) for p in planned)]
-        required = ["code", "security"] + (["jvm"] if reasons else [])
-        return {"required": required, "jvm_reasons": reasons[:6], "files": files, "outside_plan": drift}
+        # Security: decided from the diff alone. Renames count as delete plus add, so a file moved
+        # out of a security path still matches its old path; only added lines are scanned.
+        sec_cfg, span = self.store.config()["routing"]["security_review"], f"{self.meta['base_sha']}..HEAD"
+        security = []
+        sec_added = added_lines(git(["diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", span], self.wt))
+        sec_hits = [p for p in sec_cfg["content_signals"] if re.search(p, sec_added)]
+        if sec_hits:
+            security.append("added lines match security signals: " + ", ".join(sec_hits[:4]))
+        sec_paths = [p for p in git(["diff", "--name-only", "-z", "--no-renames", span], self.wt).split("\0") if p]
+        for f in sec_paths:
+            if any(path_matches(f, g) for g in sec_cfg["path_globs"]):
+                security.append(f"security path changed: {f}")
+        required = ["code"] + (["security"] if security else []) + (["jvm"] if reasons else [])
+        return {"required": required, "jvm_reasons": reasons[:6], "security_reasons": security[:6],
+                "files": files, "outside_plan": drift}
 
     def quick_lane(self) -> dict:
         """Whether the change qualifies for the quick lane, decided from `git diff base_sha..HEAD` alone.

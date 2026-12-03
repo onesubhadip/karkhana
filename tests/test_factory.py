@@ -1438,7 +1438,7 @@ class Routing(Base):
         run, wt = self.new()
         self.commit(wt, "src/B.java", "class B {}\n")
         t = json.loads(self.f("triage", run).stdout)
-        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan", "quick_lane"}, set(t))
+        self.assertEqual({"required", "jvm_reasons", "security_reasons", "files", "outside_plan", "quick_lane"}, set(t))
         self.assertEqual((True, []), (t["quick_lane"]["eligible"], t["quick_lane"]["reasons"]))
         self.assertEqual(["src/B.java"], t["files"])
 
@@ -1455,7 +1455,74 @@ class Routing(Base):
             self.assertNotIn('"lane"', text)
             self.assertNotIn('\\"lane\\"', text)
             self.assertNotIn("follow_up", text)
-        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan"}, set(n["triage"]))
+        self.assertEqual({"required", "jvm_reasons", "security_reasons", "files", "outside_plan"}, set(n["triage"]))
+
+    def triage(self, run):
+        return json.loads(self.f("triage", run).stdout)
+
+    def test_security_skipped_without_signals(self):
+        run, wt = self.new()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
+
+    def test_security_required_by_content_signals(self):
+        for body in ("import subprocess", 'open("x")', "urllib.request.urlopen(u)", "PreToolUse", "json.loads(s)"):
+            with self.subTest(body=body):
+                run, wt = self.new(f"signal {body}")
+                self.commit(wt, "src/b.py", body + "\n")
+                t = self.triage(run)
+                self.assertIn("security", t["required"], t)
+                self.assertTrue(any(r.startswith("added lines match security signals: ")
+                                    for r in t["security_reasons"]), t)
+
+    def test_security_required_by_path(self):
+        run, wt = self.new("default path")
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"])
+        self.assertEqual(["security path changed: hooks/x.sh"], t["security_reasons"])
+        self.main_commit("auth/t.txt", "x\n")
+        run, wt = self.new("renamed out")
+        sh(["git", "mv", "auth/t.txt", "src/t.txt"], wt)
+        sh(["git", "commit", "-qm", "move"], wt)
+        t = self.triage(run)
+        self.assertIn("security", t["required"], t)
+        self.assertIn("security path changed: auth/t.txt", t["security_reasons"])
+        self.configure(routing={"security_review": {"path_globs": ["payments/"]}})
+        run, wt = self.new("override")
+        self.commit(wt, "payments/p.txt", "x\n")
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"])
+        self.assertEqual(["security path changed: payments/p.txt"], t["security_reasons"])
+        run, wt = self.new("override skips default path")
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
+
+    def test_security_ignores_deleted_lines(self):
+        self.main_commit("src/old.py", "import subprocess\n")
+        run, wt = self.new()
+        sh(["git", "rm", "-q", "src/old.py"], wt)
+        sh(["git", "commit", "-qm", "drop"], wt)
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
+
+    def test_security_and_jvm_are_independent(self):
+        safe = ("src/B.java", "class B {}\n")
+        risky = ("src/b.py", "import subprocess\n")
+        hot = ("src/Hot.java", "class Hot { synchronized void onTick() {} }\n")
+        cases = [("neither", [safe], ["code"]), ("security only", [risky], ["code", "security"]),
+                 ("jvm only", [hot], ["code", "jvm"]), ("both", [risky, hot], ["code", "security", "jvm"])]
+        for name, files, required in cases:
+            with self.subTest(name):
+                run, wt = self.new(name)
+                for path, body in files:
+                    self.commit(wt, path, body)
+                t = self.triage(run)
+                self.assertEqual(required, t["required"], t)
+                self.assertEqual("security" in required, bool(t["security_reasons"]), t)
+                self.assertEqual("jvm" in required, bool(t["jvm_reasons"]), t)
 
     def test_summary_exposes_lane_and_quick_lane(self):
         run, wt = self.new()
