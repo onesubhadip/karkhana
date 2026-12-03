@@ -79,6 +79,7 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 def now() -> str:
     return datetime.now(timezone.utc).strftime(TIME_FORMAT)
 
+
 # ISO 8601 with a zone; fractional seconds of any length. Not fromisoformat: before Python 3.11
 # it rejects "Z" and fractions that are not 3 or 6 digits, and gh prints both.
 _ISO_TIME = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?"
@@ -122,7 +123,7 @@ def parse_merge_state(stdout: str) -> dict:
         words = lines[-1].split() if lines else []
         state = words[0] if words else None
         merged_at = words[1] if len(words) > 1 else None
-    state = str(state).strip().upper() if state is not None else ""
+    state = state.strip().upper() if isinstance(state, str) else ""
     return {"state": state or "UNKNOWN", "merged_at": normalise_time(merged_at)}
 
 
@@ -979,6 +980,10 @@ class Run:
         return rec
 
     def _provider(self, argv) -> str:
+        out = self._provider_output(argv).splitlines()
+        return out[-1] if out else ""
+
+    def _provider_output(self, argv) -> str:
         try:
             p = subprocess.run(argv, cwd=self.wt, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=120)
@@ -988,27 +993,63 @@ class Run:
             raise FactoryError(f"{argv[0]} did not answer within 2 minutes")
         if p.returncode != 0:
             raise FactoryError(f"{argv[0]} failed: {p.stderr.strip() or p.stdout.strip()}")
-        out = p.stdout.strip().splitlines()
-        return out[-1] if out else ""
+        return p.stdout.strip()
+
+    # merge state -------------------------------------------------------------
+    @staticmethod
+    def _has_merge_host(cfg: dict) -> bool:
+        """Whether the factory can ask the PR host about a merge. `cfg` is the `pr` section."""
+        return bool(cfg["status_command"]) or cfg["provider"] == "github"
+
+    def _merge_argv(self, cfg: dict):
+        """The command that asks the PR host for merge state, or None when there is no host."""
+        if not self._has_merge_host(cfg):
+            return None
+        branch = self.meta["branch"]
+        if not cfg["status_command"]:
+            return ["gh", "pr", "view", branch, "--json", "state,mergedAt"]
+        try:
+            return [a.format(branch=branch) for a in cfg["status_command"]]
+        except (KeyError, IndexError, ValueError, AttributeError) as e:
+            raise FactoryError(f"pr.status_command: only the {{branch}} placeholder is allowed; "
+                               f"write a literal brace as {{{{ or }}}} ({type(e).__name__}: {e})")
+
+    def merge_state(self) -> dict | None:
+        """One call to the PR host: {"state", "merged_at"}, or None when there is no host to ask.
+        The only place merge state is read from a host. Never merges anything."""
+        argv = self._merge_argv(self.store.config()["pr"])
+        if argv is None:
+            return None
+        return parse_merge_state(self._provider_output(argv))
+
+    def _record_merge(self, host: dict | None) -> str | None:
+        """Store the merge in pr.json and return the `merged` event detail, or None if it is
+        already recorded. `host` is merge_state()'s answer (MERGED), or None when there is no host."""
+        with self.locked():
+            pr = self.data("pr.json")
+            if pr.get("merged"):
+                return None
+            merged_at = (host or {}).get("merged_at")
+            pr["merged"] = merged_at or now()
+            write_json(self.art / "pr.json", pr)
+        if host is None:
+            return "no PR host to ask; the human approval confirmed the merge"
+        if merged_at:
+            return f"confirmed by PR host, merged at {merged_at}"
+        return "confirmed by PR host; it gave no merge time, so the time the factory saw the merge was recorded"
 
     def sync(self) -> bool:
         """Ask the PR host whether the PR is merged. Never merges anything."""
         pr = self.data("pr.json")
         if not pr or pr.get("merged"):
             return False
-        cfg = self.store.config()["pr"]
-        if cfg["status_command"]:
-            argv = [a.format(branch=self.meta["branch"]) for a in cfg["status_command"]]
-        elif cfg["provider"] == "github":
-            argv = ["gh", "pr", "view", self.meta["branch"], "--json", "state", "--jq", ".state"]
-        else:
+        host = self.merge_state()
+        if host is None or host["state"] != "MERGED":
             return False
-        if self._provider(argv).strip().upper() != "MERGED":
+        detail = self._record_merge(host)
+        if detail is None:
             return False
-        with self.locked():
-            pr["merged"] = now()
-            write_json(self.art / "pr.json", pr)
-        self.event("merged", "confirmed by PR host")
+        self.event("merged", detail)
         import tracker
         tracker.on_merged(self)
         return True

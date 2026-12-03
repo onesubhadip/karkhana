@@ -644,6 +644,7 @@ class MergeGate(Base):
                           ("2026-12-01T10:00:00.123456789Z", "2026-12-01T10:00:00Z"),
                           ("2026-12-01T05:00:00-0500", "2026-12-01T10:00:00Z"),
                           (None, None), ("", None), ("0001-01-01T00:00:00Z", None),
+                          ("0001-01-01T00:00:00+05:30", None),
                           ("2026-12-01T10:00:00", None), ("yesterday", None),
                           ("2026-02-30T10:00:00Z", None), (20261201, None)]:
             self.assertEqual(want, fl.normalise_time(raw), raw)
@@ -655,9 +656,64 @@ class MergeGate(Base):
                           ("MERGED 2026-12-01T10:00:00Z", ("MERGED", "2026-12-01T10:00:00Z")),
                           ("merged\n", ("MERGED", None)),
                           ("checking the host\nstill checking\nOPEN\n\n", ("OPEN", None)),
-                          ("", ("UNKNOWN", None)), ("{}", ("UNKNOWN", None))]:
+                          ("", ("UNKNOWN", None)), ("{}", ("UNKNOWN", None)),
+                          ('{"state": null}', ("UNKNOWN", None)), ('{"state": 1}', ("UNKNOWN", None))]:
             got = fl.parse_merge_state(raw)
             self.assertEqual(want, (got["state"], got["merged_at"]), raw)
+
+    def to_merge(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_all(run)
+        self.f("pr", run)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        return run, wt
+
+    def fake_host(self, output):
+        """A status_command that prints whatever the state file holds and logs each call."""
+        d = Path(self.tmp.name)
+        self.calls = d / "calls.log"
+        (d / "state").write_text(output)
+        script = d / "host.py"
+        script.write_text("import sys\nfrom pathlib import Path\nd = Path(__file__).parent\n"
+                          "with open(d / 'calls.log', 'a') as f:\n    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                          "print((d / 'state').read_text())\n")
+        self.configure(pr={"provider": "none", "status_command": [sys.executable, str(script), "{branch}"]})
+
+    def host_calls(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def run_obj(self, run):
+        return fl.Store(str(self.repo)).run(run)
+
+    def last_event(self, run, kind):
+        return [e for e in self.run_obj(run).events() if e["kind"] == kind][-1]
+
+    def test_sync_records_host_time(self):
+        run, _ = self.to_merge()
+        self.fake_host("OPEN")
+        self.assertEqual("", self.f("sync", run).stdout)
+        self.assertNotIn("merged", self.run_obj(run).data("pr.json"))
+        self.assertEqual(1, len(self.host_calls()))
+        self.fake_host('{"state":"MERGED","mergedAt":"2026-12-01T15:30:00+05:30"}')
+        self.assertEqual(f"{run}: merged\n", self.f("sync", run).stdout)
+        self.assertEqual("2026-12-01T10:00:00Z", self.run_obj(run).data("pr.json")["merged"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual(2, len(self.host_calls()))
+        self.assertEqual(self.run_obj(run).meta["branch"], self.host_calls()[-1])
+        self.assertIn("merged at 2026-12-01T10:00:00Z", self.last_event(run, "merged")["detail"])
+        self.assertEqual("", self.f("sync", run).stdout)
+        self.assertEqual(2, len(self.host_calls()), "a merged run is not asked again")
+
+    def test_bare_state_output_still_works_for_sync(self):
+        run, _ = self.to_merge()
+        self.fake_host("MERGED")
+        self.assertEqual(f"{run}: merged\n", self.f("sync", run).stdout)
+        self.assertRegex(self.run_obj(run).data("pr.json")["merged"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn("gave no merge time", self.last_event(run, "merged")["detail"])
+        self.assertEqual(1, len(self.host_calls()))
 
 
 class Board(Base):
