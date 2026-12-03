@@ -1210,5 +1210,41 @@ class BaseName(Base):
         self.assertEqual("", sh(["git", "branch", "--list", "factory/*"], self.repo).stdout.strip())
 
 
+class Routing(Base):
+    def test_routing_defaults_are_valid(self):
+        self.assertEqual([], fl.check_config(fl.DEFAULT_CONFIG))
+        routing = fl.DEFAULT_CONFIG["routing"]
+        self.assertEqual({"max_changed_lines", "risk_paths", "dependency_files"}, set(routing["quick_lane"]))
+        self.assertEqual({"path_globs", "content_signals"}, set(routing["security_review"]))
+
+    def test_routing_config_rejects_wrong_types(self):
+        cases = [
+            ({"routing": None}, "routing must be an object"),
+            ({"routing": {"quick_lane": []}}, "routing.quick_lane must be an object"),
+            ({"routing": {"quick_lane": {"max_changed_lines": 0}}}, "routing.quick_lane.max_changed_lines"),
+            ({"routing": {"quick_lane": {"max_changed_lines": True}}}, "routing.quick_lane.max_changed_lines"),
+            ({"routing": {"quick_lane": {"max_changed_lines": "5"}}}, "routing.quick_lane.max_changed_lines"),
+            ({"routing": {"quick_lane": {"risk_paths": "hooks/"}}}, "routing.quick_lane.risk_paths"),
+            ({"routing": {"quick_lane": {"dependency_files": [""]}}}, "routing.quick_lane.dependency_files"),
+            ({"routing": {"security_review": {"path_globs": [1]}}}, "routing.security_review.path_globs"),
+            ({"routing": {"security_review": {"content_signals": "x"}}}, "routing.security_review.content_signals"),
+            ({"routing": {"security_review": {"content_signals": ["("]}}}, "routing.security_review.content_signals"),
+        ]
+        for over, says in cases:
+            problems = fl.check_config(fl.merge(fl.DEFAULT_CONFIG, over))
+            self.assertEqual(1, len(problems), (over, problems))
+            self.assertIn(says, problems[0], over)
+        bad_regex = fl.check_config(fl.merge(fl.DEFAULT_CONFIG,
+                                             {"routing": {"security_review": {"content_signals": ["("]}}}))
+        self.assertIn("'('", bad_regex[0])
+        self.assertIn("invalid regular expression", bad_regex[0])
+
+    def test_invalid_routing_config_is_explained(self):
+        self.configure(routing={"quick_lane": {"max_changed_lines": True}})
+        p = self.f("new", "--title", "x", stdin="y", ok=False)
+        self.assertNotEqual(0, p.returncode)
+        self.assertIn("routing.quick_lane.max_changed_lines", p.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

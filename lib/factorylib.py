@@ -65,6 +65,48 @@ DEFAULT_CONFIG = {
         "command": {"create": [], "event": []},
     },
     "epic": {"max_active": 3},
+    # Smart routing. Matching rules: risk_paths and path_globs use path_matches(); dependency_files
+    # match a file's basename with fnmatch, or its full path with path_matches().
+    "routing": {
+        "quick_lane": {
+            "max_changed_lines": 60,
+            "risk_paths": [
+                ".claude/factory.json", "lib/hooks.py", "hooks/",
+                ".github/", ".gitlab-ci.yml", ".circleci/", ".buildkite/", "Jenkinsfile", "azure-pipelines.yml",
+                "auth/", "*/auth/*", "*/auth*", "*/Auth*",
+                "migrations/", "*/migrations/*", "*/migration/*", "db/migrate/", "*/db/migrate/*",
+            ],
+            "dependency_files": [
+                "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+                "requirements*.txt", "Pipfile", "Pipfile.lock", "pyproject.toml", "poetry.lock", "uv.lock",
+                "setup.py", "setup.cfg", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle",
+                "settings.gradle.kts", "gradle.lockfile", "libs.versions.toml", "go.mod", "go.sum",
+                "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "composer.json", "composer.lock",
+                "*.csproj", "packages.lock.json",
+            ],
+        },
+        # Reserved for routing; defined and validated, not used yet.
+        "security_review": {
+            "path_globs": ["hooks/", "lib/hooks.py", ".claude/", ".github/", "auth/", "*/auth/*",
+                           "*/security/*", "*/crypto/*"],
+            "content_signals": [
+                # subprocess
+                r"\bsubprocess\b", r"\bos\.system\b", r"\bPopen\b", r"\bProcessBuilder\b",
+                r"\bRuntime\.getRuntime\(\)\.exec\b", r"\bshell\s*=\s*True\b", r"\bexec(Sync|File)?\(",
+                # file I/O
+                r"\bopen\(", r"\.(read|write)_(text|bytes)\(", r"\bFiles\.\w+\(", r"\bFile(Input|Output)Stream\b",
+                r"\bfs\.\w+\(",
+                # network I/O
+                r"\burllib\b", r"\brequests\.\w+\(", r"\bhttp\.client\b", r"\bsocket\b", r"\bfetch\(",
+                r"\bHttpClient\b", r"\bURLConnection\b",
+                # hooks
+                r"\bhookSpecificOutput\b", r"\b(PreToolUse|PostToolUse|UserPromptSubmit)\b",
+                # input parsing
+                r"\bjson\.loads?\(", r"\bpickle\.loads?\(", r"\byaml\.(unsafe_)?load\(", r"\beval\(",
+                r"\bJSON\.parse\(", r"\bObjectMapper\b", r"\b[Dd]eserializ\w*",
+            ],
+        },
+    },
 }
 
 
@@ -242,7 +284,43 @@ def check_config(cfg: dict) -> list[str]:
         want(bool(tr.get("command", {}).get("create")), "tracker.provider is command, so tracker.command.create must be set")
     want(isinstance(cfg.get("epic", {}).get("max_active"), int) and cfg["epic"]["max_active"] > 0,
          "epic.max_active must be a positive whole number")
+    check_routing(cfg.get("routing"), want)
     return bad
+
+
+def check_routing(routing, want):
+    """The routing section's problems, reported through check_config()'s want()."""
+    if not isinstance(routing, dict):
+        want(False, "routing must be an object with quick_lane and security_review")
+        return
+
+    def globs(section, key):
+        v = section.get(key)
+        return isinstance(v, list) and all(isinstance(g, str) and g for g in v)
+
+    quick = routing.get("quick_lane")
+    if isinstance(quick, dict):
+        n = quick.get("max_changed_lines")
+        want(isinstance(n, int) and not isinstance(n, bool) and n > 0,
+             "routing.quick_lane.max_changed_lines must be a positive whole number")
+        for key in ("risk_paths", "dependency_files"):
+            want(globs(quick, key), f"routing.quick_lane.{key} must be a list of path globs")
+    else:
+        want(False, "routing.quick_lane must be an object")
+    sec = routing.get("security_review")
+    if isinstance(sec, dict):
+        want(globs(sec, "path_globs"), "routing.security_review.path_globs must be a list of path globs")
+        signals = sec.get("content_signals")
+        if globs(sec, "content_signals"):
+            for p in signals:
+                try:
+                    re.compile(p)
+                except re.error as e:
+                    want(False, f"routing.security_review.content_signals has an invalid regular expression {p!r}: {e}")
+        else:
+            want(False, "routing.security_review.content_signals must be a list of regular expressions")
+    else:
+        want(False, "routing.security_review must be an object")
 
 
 # --------------------------------------------------------------------------- store
