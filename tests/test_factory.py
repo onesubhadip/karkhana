@@ -1322,6 +1322,25 @@ class Routing(Base):
                          fl.parse_numstat(out))
         self.assertEqual([], fl.parse_numstat(""))
 
+    def test_added_lines_parses_hunks(self):
+        diff = ("diff --git a/x b/x\n"
+                "index 1111111..2222222 100644\n"
+                "--- a/x\n"
+                "+++ b/x\n"
+                "@@ -1 +1,2 @@\n"
+                "-open(x)\n"
+                "+kept = 1\n"
+                "++ subprocess\n"
+                "+++ os.system(cmd)\n"
+                "diff --git a/y b/y\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/y\n"
+                "@@ -0,0 +1 @@\n"
+                "+second file\n")
+        self.assertEqual("kept = 1\n+ subprocess\n++ os.system(cmd)\nsecond file", fl.added_lines(diff))
+        self.assertEqual("", fl.added_lines(""))
+
     def test_quick_lane_eligible_small_change(self):
         run, wt = self.new()
         self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 0, "max_changed_lines": 60},

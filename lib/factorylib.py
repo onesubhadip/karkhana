@@ -1301,6 +1301,23 @@ def parse_numstat(out: str) -> list[tuple[int | None, int | None, str]]:
     return rows
 
 
+def added_lines(diff: str) -> str:
+    """Added lines of a `git diff -U0`, without their leading `+`, joined by newlines.
+
+    Only `+` lines inside a hunk count: `diff --git` ends a hunk and `@@` starts one, so a
+    `+++ b/path` header is never content, while an added line whose text starts with `++` is.
+    """
+    out, in_hunk = [], False
+    for line in diff.splitlines():
+        if line.startswith("diff --git"):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            out.append(line[1:])
+    return "\n".join(out)
+
+
 def paths_overlap(a: list[str], b: list[str]) -> bool:
     def prefix(p):
         return re.split(r"[*?\[]", p)[0].rstrip("/")
