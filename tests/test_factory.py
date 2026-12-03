@@ -709,6 +709,141 @@ class Board(Base):
         self.assertNotIn("s3cret", json.dumps(c))
 
 
+def assistant(mid, inp, out, read=0, write=0, text="ok"):
+    """One transcript line as Claude Code writes it: one line per content block, same usage on each."""
+    return json.dumps({"type": "assistant", "message": {
+        "id": mid, "role": "assistant", "content": [{"type": "text", "text": text}],
+        "usage": {"input_tokens": inp, "output_tokens": out,
+                  "cache_read_input_tokens": read, "cache_creation_input_tokens": write}}})
+
+
+class Spend(Base):
+    T0 = 1_780_000_000
+
+    def ts(self, offset):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0 + offset))
+
+    def transcript(self, name, lines):
+        p = Path(self.tmp.name) / "transcripts" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(lines) + "\n")
+        return p
+
+    def hook(self, wt, kind, agent, agent_id=None, **extra):
+        ev = {"cwd": str(wt), "hook_event_name": kind, "agent_type": agent, **extra}
+        if agent_id:
+            ev["agent_id"] = agent_id
+        return sh([*HOOK, "track"], wt, json.dumps(ev))
+
+    def stop(self, wt, agent, agent_id, *lines):
+        path = self.transcript(f"{agent_id}-{time.monotonic_ns()}.jsonl", lines)
+        return self.hook(wt, "SubagentStop", agent, agent_id, agent_transcript_path=str(path))
+
+    def spend(self, run):
+        return board.describe(fl.Store(str(self.repo)).run(run))["spend"]
+
+    def test_subagent_stop_records_token_usage(self):
+        run, wt = self.new()
+        self.hook(wt, "SubagentStart", "factory:builder", "b1")
+        repeated = assistant("msg_1", 10, 100, 1000, 50, text="SECRET-hunter2")
+        self.stop(wt, "factory:builder", "b1",
+                  json.dumps({"type": "user", "message": {"content": "the usage of SECRET-hunter2"}}),
+                  repeated, repeated, repeated,
+                  assistant("msg_2", 5, 20, 300, 0),
+                  '{"type": "assistant", "message": {"usage": broken')
+        sp = self.spend(run)
+        self.assertEqual({"input": 15, "output": 120, "cache_read": 1300, "cache_write": 50,
+                          "agents": 1, "partial": False}, sp["tokens"])
+        raw = (fl.Store(str(self.repo)).run(run).dir / "usage.jsonl").read_text()
+        self.assertEqual(1, len(raw.splitlines()))
+        rec = json.loads(raw)
+        self.assertEqual(("factory:builder", "b1", 2), (rec["agent"], rec["agent_id"], rec["messages"]))
+        for text in (raw, json.dumps(board.describe(fl.Store(str(self.repo)).run(run)))):
+            self.assertNotIn("hunter2", text)
+
+    def test_usage_transcript_found_from_session_path(self):
+        run, wt = self.new()
+        session = Path(self.tmp.name) / "project" / "sess-1.jsonl"
+        sub = session.parent / "sess-1" / "subagents" / "agent-a77.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text(assistant("m", 3, 4, 5, 6) + "\n")
+        self.hook(wt, "SubagentStop", "factory:analyst", "a77", transcript_path=str(session))
+        self.assertEqual({"input": 3, "output": 4, "cache_read": 5, "cache_write": 6, "agents": 1, "partial": False},
+                         self.spend(run)["tokens"])
+
+    def test_missing_transcript_leaves_usage_unrecorded(self):
+        run, wt = self.new()
+        gone = Path(self.tmp.name) / "nowhere"
+        p = self.hook(wt, "SubagentStop", "factory:builder", "b9",
+                      agent_transcript_path=str(gone / "agent.jsonl"), transcript_path=str(gone / "s.jsonl"))
+        self.assertEqual(0, p.returncode)
+        r = fl.Store(str(self.repo)).run(run)
+        self.assertIn(("agent_finished", "factory:builder"), [(e["kind"], e["detail"]) for e in r.events()])
+        self.assertFalse((r.dir / "usage.jsonl").exists())
+        self.assertIsNone(self.spend(run)["tokens"])
+
+    def test_usage_totals_by_role_and_stage(self):
+        run, wt = self.new()
+        self.hook(wt, "SubagentStart", "factory:mystery", "m1")
+        self.stop(wt, "factory:mystery", "m1", assistant("x", 7, 7))
+        self.hook(wt, "SubagentStart", "factory:code-reviewer", "c1")
+        self.stop(wt, "factory:code-reviewer", "c1", assistant("c", 1, 2, 3, 4))
+        self.hook(wt, "SubagentStart", "factory:builder", "b1")
+        self.stop(wt, "factory:builder", "b1", assistant("b", 10, 100))
+        # Resumed: the same agent reports its cumulative usage again, with no new start.
+        self.stop(wt, "factory:builder", "b1", assistant("b", 10, 100), assistant("b2", 20, 200))
+        self.hook(wt, "SubagentStart", "factory:builder", "b2")
+        self.stop(wt, "factory:builder", "b2", assistant("z", 5, 50, 500, 5))
+        sp = self.spend(run)
+        self.assertEqual({"input": 43, "output": 359, "cache_read": 503, "cache_write": 9, "agents": 4,
+                          "partial": False}, sp["tokens"])
+        got = [(r["role"], r["stage"], r["runs"], r["tokens"]) for r in sp["roles"]]
+        self.assertEqual([
+            ("builder", "build", 2, {"input": 35, "output": 350, "cache_read": 500, "cache_write": 5}),
+            ("code-reviewer", "review", 1, {"input": 1, "output": 2, "cache_read": 3, "cache_write": 4}),
+            ("mystery", None, 1, {"input": 7, "output": 7, "cache_read": 0, "cache_write": 0}),
+        ], got)
+
+    def test_agent_time_unions_overlapping_agents(self):
+        run, _ = self.new()
+        r = fl.Store(str(self.repo)).run(run)
+        script = [(0, "created", ""),
+                  (10, "agent_started", "factory:builder"),
+                  (110, "agent_started", "factory:builder"),       # restarted: the first attempt ends here
+                  (310, "agent_finished", "factory:builder"),
+                  (400, "agent_started", "factory:code-reviewer"),
+                  (450, "agent_started", "factory:security-reviewer"),
+                  (500, "agent_finished", "factory:code-reviewer"),
+                  (600, "agent_finished", "factory:security-reviewer"),
+                  (650, "agent_finished", "factory:analyst"),      # never started: ignored
+                  (700, "agent_started", "factory:planner")]      # still working
+        events = [{"ts": self.ts(o), "kind": k, "detail": d} for o, k, d in script]
+        (r.dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        fl.write_json(r.dir / "heartbeat.json", {"ts": self.ts(1000), "tool": "Read"})
+        t = lambda o: self.T0 + o  # noqa: E731
+        self.assertEqual([("builder", t(10), t(110)), ("builder", t(110), t(310)),
+                          ("code-reviewer", t(400), t(500)), ("security-reviewer", t(450), t(600)),
+                          ("planner", t(700), t(1000))],
+                         board.agent_intervals(events, self.ts(1000)))
+        self.assertEqual([("planner", t(700), t(700))], board.agent_intervals(events[-1:], self.ts(500)))
+        sp = self.spend(run)
+        self.assertEqual(300 + 200 + 300, sp["agent_seconds"])
+        self.assertEqual([("planner", "plan", 1, 300), ("builder", "build", 2, 300),
+                          ("code-reviewer", "review", 1, 100), ("security-reviewer", "review", 1, 150)],
+                         [(x["role"], x["stage"], x["runs"], x["seconds"]) for x in sp["roles"]])
+        self.assertIsNone(sp["tokens"])
+        self.assertTrue(all(x["tokens"] is None for x in sp["roles"]))
+
+    def test_spend_marks_end_of_finished_runs(self):
+        run, _ = self.new()
+        r = fl.Store(str(self.repo)).run(run)
+        sp = self.spend(run)
+        self.assertEqual((r.meta["created"], None, 0), (sp["started"], sp["ended"], sp["agent_seconds"]))
+        self.f("cancel", run, "--reason", "not needed")
+        r = fl.Store(str(self.repo)).run(run)
+        self.assertEqual(r.meta["cancelled"], self.spend(run)["ended"])
+
+
 class Dashboard(Base):
     @contextlib.contextmanager
     def served(self):
@@ -763,6 +898,8 @@ class Dashboard(Base):
         with self.served() as (url, opener):
             state = json.load(opener.open(url + "/api/state"))
             self.assertEqual(run, state["repos"][0]["runs"][0]["id"])
+            spend = state["repos"][0]["runs"][0]["spend"]
+            self.assertEqual((None, 0), (spend["tokens"], spend["agent_seconds"]))
             self.assertIn("thing", opener.open(f"{url}/api/artifact?repo=0&run={run}&name=intake.md").read().decode())
             for req in (urllib.request.Request(url + "/api/state", headers={"Host": "evil.example"}),
                         urllib.request.Request(f"{url}/api/artifact?run={run}&name=../run.json")):
