@@ -878,6 +878,24 @@ class Board(Base):
         self.assertNotIn("hunter2", json.dumps(c))
         self.assertNotIn("s3cret", json.dumps(c))
 
+    def test_describe_includes_lane_and_follow_up(self):
+        run, _ = self.new()
+        path = self.repo / ".git" / "factory" / "runs" / run / "run.json"
+
+        def routed():
+            c, _ = self.card(run)
+            return c["lane"], c["follow_up"]
+
+        self.assertEqual(("full", None), routed())
+        meta = json.loads(path.read_text())
+        del meta["lane"], meta["follow_up"]
+        fl.write_json(path, meta)
+        self.assertEqual(("full", None), routed())
+        fl.write_json(path, {**meta, "lane": "bogus"})
+        self.assertEqual("full", routed()[0])
+        fl.write_json(path, {**meta, "lane": "quick", "follow_up": "parent-x"})
+        self.assertEqual(("quick", "parent-x"), routed())
+
 
 def assistant(mid, inp, out, read=0, write=0, text="ok"):
     """One transcript line as Claude Code writes it: one line per content block, same usage on each."""
