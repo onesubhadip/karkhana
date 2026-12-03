@@ -637,6 +637,171 @@ class Robustness(Base):
         self.assertFalse(wt.exists())
         self.assertEqual("cancelled", self.nxt(run)["stage"])
 
+class MergeGate(Base):
+    def test_merge_output_and_time_parsing(self):
+        for raw, want in [("2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z"),
+                          ("2026-12-01T15:30:00.123+05:30", "2026-12-01T10:00:00Z"),
+                          ("2026-12-01T10:00:00.123456789Z", "2026-12-01T10:00:00Z"),
+                          ("2026-12-01T05:00:00-0500", "2026-12-01T10:00:00Z"),
+                          (None, None), ("", None), ("0001-01-01T00:00:00Z", None),
+                          ("0001-01-01T00:00:00+05:30", None),
+                          ("2026-12-01T10:00:00", None), ("yesterday", None),
+                          ("2026-02-30T10:00:00Z", None), (20261201, None)]:
+            self.assertEqual(want, fl.normalise_time(raw), raw)
+        gh = {"state": "MERGED", "mergedAt": "2026-12-01T10:00:00Z"}
+        for raw, want in [(json.dumps(gh), ("MERGED", "2026-12-01T10:00:00Z")),
+                          (json.dumps(gh, indent=2), ("MERGED", "2026-12-01T10:00:00Z")),
+                          ("fetching...\n" + json.dumps(gh), ("MERGED", "2026-12-01T10:00:00Z")),
+                          ('{"state":"OPEN","mergedAt":null}', ("OPEN", None)),
+                          ("MERGED 2026-12-01T10:00:00Z", ("MERGED", "2026-12-01T10:00:00Z")),
+                          ("merged\n", ("MERGED", None)),
+                          ("checking the host\nstill checking\nOPEN\n\n", ("OPEN", None)),
+                          ("", ("UNKNOWN", None)), ("{}", ("UNKNOWN", None)),
+                          ('{"state": null}', ("UNKNOWN", None)), ('{"state": 1}', ("UNKNOWN", None))]:
+            got = fl.parse_merge_state(raw)
+            self.assertEqual(want, (got["state"], got["merged_at"]), raw)
+
+    def to_merge(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        self.review_all(run)
+        self.f("pr", run)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        return run, wt
+
+    def fake_host(self, output):
+        """A status_command that prints whatever the state file holds and logs each call."""
+        d = Path(self.tmp.name)
+        self.calls = d / "calls.log"
+        (d / "state").write_text(output)
+        script = d / "host.py"
+        script.write_text("import sys\nfrom pathlib import Path\nd = Path(__file__).parent\n"
+                          "with open(d / 'calls.log', 'a') as f:\n    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                          "print((d / 'state').read_text())\n")
+        self.configure(pr={"provider": "none", "status_command": [sys.executable, str(script), "{branch}"]})
+
+    def host_calls(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def run_obj(self, run):
+        return fl.Store(str(self.repo)).run(run)
+
+    def last_event(self, run, kind):
+        return [e for e in self.run_obj(run).events() if e["kind"] == kind][-1]
+
+    def test_sync_records_host_time(self):
+        run, _ = self.to_merge()
+        self.fake_host("OPEN")
+        self.assertEqual("", self.f("sync", run).stdout)
+        self.assertNotIn("merged", self.run_obj(run).data("pr.json"))
+        self.assertEqual(1, len(self.host_calls()))
+        self.fake_host('{"state":"MERGED","mergedAt":"2026-12-01T15:30:00+05:30"}')
+        self.assertEqual(f"{run}: merged\n", self.f("sync", run).stdout)
+        self.assertEqual("2026-12-01T10:00:00Z", self.run_obj(run).data("pr.json")["merged"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual(2, len(self.host_calls()))
+        self.assertEqual(self.run_obj(run).meta["branch"], self.host_calls()[-1])
+        self.assertIn("merged at 2026-12-01T10:00:00Z", self.last_event(run, "merged")["detail"])
+        self.assertEqual("", self.f("sync", run).stdout)
+        self.assertEqual(2, len(self.host_calls()), "a merged run is not asked again")
+
+    def test_bare_state_output_still_works_for_sync(self):
+        run, _ = self.to_merge()
+        self.fake_host("MERGED")
+        self.assertEqual(f"{run}: merged\n", self.f("sync", run).stdout)
+        self.assertRegex(self.run_obj(run).data("pr.json")["merged"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn("gave no merge time", self.last_event(run, "merged")["detail"])
+        self.assertEqual(1, len(self.host_calls()))
+
+    def test_open_pr_blocks_merge_approval(self):
+        run, _ = self.to_merge()
+        self.fake_host("checking\nOPEN")
+        gate = self.nxt(run)
+        self.assertIn("Approval is refused until the host reports the PR as MERGED", gate["why"])
+        art = self.run_obj(run).art
+        before = [(art / n).read_bytes() for n in ("approvals.json", "pr.json")]
+        out = self.human(gate["approval_command"])
+        self.assertIn("block", out)
+        self.assertIn("OPEN", out)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        self.assertEqual(before, [(art / n).read_bytes() for n in ("approvals.json", "pr.json")])
+        self.assertEqual(1, len(self.host_calls()))
+
+    def test_merged_pr_approval_records_host_time(self):
+        run, _ = self.to_merge()
+        self.fake_host("MERGED 2026-12-01T10:00:00Z")
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        r = self.run_obj(run)
+        self.assertEqual("2026-12-01T10:00:00Z", r.data("pr.json")["merged"])
+        self.assertEqual("awaiting_merge", r.data("approvals.json")[-1]["stage"])
+        self.assertEqual(1, len(self.host_calls()))
+        kinds = [e["kind"] for e in r.events()]
+        self.assertLess(len(kinds) - 1 - kinds[::-1].index("approved"), len(kinds) - 1 - kinds[::-1].index("merged"))
+        self.assertTrue(self.last_event(run, "approved")["detail"].startswith("awaiting_merge by human via "))
+        self.assertIn("merged at 2026-12-01T10:00:00Z", self.last_event(run, "merged")["detail"])
+
+    def test_github_provider_asks_gh_once(self):
+        d = Path(self.tmp.name)
+        sh(["git", "init", "-q", "--bare", str(d / "origin.git")], d)
+        sh(["git", "remote", "add", "origin", str(d / "origin.git")], self.repo)
+        (d / "bin").mkdir()
+        gh = d / "bin" / "gh"
+        gh.write_text(f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+                      f"d = Path({str(d)!r})\n"
+                      "with open(d / 'gh.log', 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                      "if sys.argv[1:3] == ['pr', 'create']:\n    print('https://github.example/o/r/pull/1')\n"
+                      "elif sys.argv[1:3] == ['pr', 'view']:\n    print((d / 'state').read_text())\n")
+        gh.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(d / "bin") + os.pathsep + old_path
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        self.configure(pr={"provider": "github"})
+
+        def views():
+            calls = [json.loads(line) for line in (d / "gh.log").read_text().splitlines()]
+            return [c for c in calls if c[:2] == ["pr", "view"]]
+
+        run, _ = self.to_merge()
+        self.assertIn("refused until the host reports the PR as MERGED", self.nxt(run)["why"])
+        branch = self.run_obj(run).meta["branch"]
+        (d / "state").write_text(json.dumps({"state": "OPEN", "mergedAt": None}, indent=2))
+        out = self.human(self.nxt(run)["approval_command"])
+        self.assertIn("block", out)
+        self.assertIn("OPEN", out)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        self.assertEqual(1, len(views()))
+        (d / "state").write_text('{"state":"MERGED","mergedAt":"2026-12-01T15:30:00+05:30"}')
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual("2026-12-01T10:00:00Z", self.run_obj(run).data("pr.json")["merged"])
+        self.assertEqual([["pr", "view", branch, "--json", "state,mergedAt"]] * 2, views())
+
+    def test_no_host_approval_confirms_merge(self):
+        run, _ = self.to_merge()
+        gate = self.nxt(run)
+        self.assertIn("your approval is the record of the merge", gate["why"])
+
+        self.configure(pr={"provider": "none", "status_command": ["echo", "{oops}"]})
+        with self.assertRaises(fl.FactoryError) as e:
+            self.run_obj(run).merge_state()
+        self.assertIn("pr.status_command", str(e.exception))
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"], "a bad template never breaks factory next")
+        self.assertIn("pr.status_command", self.human(gate["approval_command"]))
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+
+        for pr in ({"provider": "manual"}, {"provider": "none"},
+                   {"provider": "command", "command": ["echo", "https://pr.example/1"]}):
+            self.configure(pr=pr)
+            self.assertIsNone(self.run_obj(run).merge_state(), pr)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertRegex(self.run_obj(run).data("pr.json")["merged"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn("no PR host to ask", self.last_event(run, "merged")["detail"])
+
+
 class Board(Base):
     def card(self, run):
         c = board.describe(fl.Store(str(self.repo)).run(run))
