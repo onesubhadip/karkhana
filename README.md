@@ -125,11 +125,11 @@ The line across the top is the factory: one station per stage, each run a small 
 
 | View | For |
 |---|---|
-| **Floor** (`1`) | Columns under each station. Cards show the gate track, what the agent is doing right now, diff size, rework count, ticket and a one-click copy of the approval command. |
-| **Runs** (`2`) | One row per run with a ribbon of the time spent in each stage, amber for time waiting on people. Sort by attention, age, time in step or size. |
+| **Floor** (`1`) | Columns under each station. Cards show the gate track, what the agent is doing right now, diff size, rework count, agent tokens and agent time spent so far, ticket and a one-click copy of the approval command. |
+| **Runs** (`2`) | One row per run with a ribbon of the time spent in each stage, amber for time waiting on people, and a Spent column with agent tokens, agent time and elapsed time. Sort by attention, age, time in step, size or tokens spent. |
 | **Inbox** (`3`) | Only the decisions: questions with the recommended option, plan acceptance criteria, findings, and the command to copy. |
 
-Also: `/` or `⌘K` to find any run, ticket or action; `n` for the next thing that needs you; `a` for activity across all factories; `?` for shortcuts. A run's drawer has its gates, acceptance criteria with the reviewer's evidence, findings, activity and every document. The tab title and icon change when something needs you, and desktop notifications are one click away. Links like `#view=inbox&open=card:0:<run-id>` reopen a view.
+Also: `/` or `⌘K` to find any run, ticket or action; `n` for the next thing that needs you; `a` for activity across all factories; `?` for shortcuts. A run's drawer has its gates, acceptance criteria with the reviewer's evidence, findings, activity and every document. Its Spend tab breaks agent time and tokens down by stage and agent, with cache reads and writes shown apart. Only the factory's subagents are counted: the session running `/factory:run` is not, and figures appear when an agent finishes. The tab title and icon change when something needs you, and desktop notifications are one click away. Links like `#view=inbox&open=card:0:<run-id>` reopen a view.
 
 - **Read-only on purpose.** There is no approve button: anything the page could click, a process on your machine could call.
 - **Derived from the same records as the gates**, so it cannot show an approval the state machine does not recognise.
@@ -175,7 +175,7 @@ Agents pin their model and effort, so a cheap orchestrator session does not make
 - **Hooks are guard rails, not a security boundary.** They match command text and file paths. A determined process could get round them, and a build step executes repository code. Keep branch protection, required human approvals and CI on the server.
 - `factory approve` refuses to run without a terminal, which stops agents' shells; it does not stop deliberate circumvention.
 - The orchestrator session may write only to `.factory-work/` inside a run's worktree. Edit a run's code yourself in your editor, not in that session.
-- Tested (`python3 tests/test_factory.py`, 41 tests): the state machine, every gate, disputes and stalls, the quality contracts, hook rules, Jira against a fake server, epics, board data and the dashboard server. The board was driven in headless Chrome against the live demo, in both themes and at phone width. **Not tested: a full run with live agents**, a real Jira site, a real `gh` or Bitbucket PR, `--bg` launch, or Windows.
+- Tested (`python3 tests/test_factory.py`, 47 tests): the state machine, every gate, disputes and stalls, the quality contracts, hook rules, token and time accounting, Jira against a fake server, epics, board data and the dashboard server. The board was driven in headless Chrome against the live demo, in both themes and at phone width. **Not tested: a full run with live agents**, a real Jira site, a real `gh` or Bitbucket PR, `--bg` launch, or Windows.
 - On Windows, if `python3` is not on PATH, change `hooks/hooks.json`.
 - If your organisation manages Claude Code, plugins, hooks or background sessions may be restricted. With sandboxing on, writes to `.git/factory` may need allowing.
 

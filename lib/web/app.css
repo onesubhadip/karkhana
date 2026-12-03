@@ -186,7 +186,9 @@ button.stat:hover span { color: var(--ink); }
 .card .ask { margin-top: 8px; font-size: 12.5px; font-weight: 600; color: var(--you); }
 .card.stuck .ask { color: var(--fail); }
 .card .copy { margin-top: 8px; }
-.card .foot { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--quiet); }
+/* The foot wraps whole items onto a second line rather than breaking one inside a narrow card. */
+.card .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 8px; font-size: 12px; color: var(--quiet); }
+.card .foot > * { white-space: nowrap; }
 .card .foot .age { margin-left: auto; }
 .live { display: flex; gap: 7px; align-items: baseline; margin-top: 8px; padding: 4px 8px; border-radius: 6px; background: var(--run-wash); color: var(--run); font-size: 12px; overflow-wrap: anywhere; }
 .live::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; transform: translateY(-1px); animation: breathe 1.4s ease-in-out infinite; }
@@ -255,6 +257,18 @@ a.chip:hover { color: var(--ink); border-color: var(--line-strong); }
 .split { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; font-size: 12.5px; color: var(--quiet); }
 .split b { color: var(--ink); font-weight: 600; }
 .split i { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 2px; background: var(--c); vertical-align: -1px; }
+
+/* spend: agent tokens and time */
+.spend { white-space: nowrap; }
+.spend.wide { white-space: nowrap; }
+.spend.wide .none { color: var(--quiet); }
+.runs .spend .sub { margin-top: 2px; }
+.spend-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.spend-table th, .spend-table td { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.spend-table thead th { font-size: 12px; font-weight: 500; color: var(--quiet); }
+.spend-table tfoot th, .spend-table tfoot td { font-weight: 600; border-bottom: 0; }
+.spend-table .n { text-align: right; }
+.spend-note { margin-top: 10px; }
 
 /* ---------------------------------------------------------------- inbox */
 .inbox { max-width: 920px; margin: 0 auto; padding: 22px 18px 60px; display: flex; flex-direction: column; gap: 14px; }

@@ -26,8 +26,16 @@ ROLE = {"code": "Code", "security": "Security", "jvm": "JVM"}
 GATE_NAMES = {"awaiting_plan_approval": "the plan", "plan_stuck": "the plan, overriding the reviewer",
               "fix_stuck": "more fix rounds", "awaiting_merge": "the merge", "stalled": "another attempt",
               "disputed": "the builder's position"}
+ROLE_STAGE = {"analyst": "discover", "planner": "plan", "plan-reviewer": "plan", "builder": "build",
+              "code-reviewer": "review", "security-reviewer": "review", "jvm-reviewer": "review"}
+STAGE_RANK = {"discover": 0, "plan": 1, "build": 2, "review": 3}
+TOKENS = ("input", "output", "cache_read", "cache_write")
 SUBMITTED = {"discovery": "Discovery finished", "answers": "Your answers recorded", "spec": "Spec written",
              "build-report": "Build finished", "pr-summary": "Pull request description written"}
+
+
+def epoch(ts: str) -> int:
+    return int(datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
 
 
 def age(ts: str | None) -> float:
@@ -146,6 +154,106 @@ def timeline(run: fl.Run, events: list[dict], column: str, questions: bool) -> l
     if segs and segs[-1]["column"] == "done" and segs[-1]["end"] is None:
         segs[-1]["end"] = segs[-1]["start"]
     return segs
+
+
+def usage(run: fl.Run) -> list[dict]:
+    """Token records written by the SubagentStop hook. A resumed agent reports cumulative totals,
+    so the last record of an agent id replaces the earlier ones (keeping its first position)."""
+    try:
+        lines = (run.dir / "usage.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    out: list[dict] = []
+    where: dict[str, int] = {}
+    for line in lines:
+        try:
+            r = json.loads(line)
+            rec = {"ts": str(r["ts"]), "agent": str(r["agent"]), "agent_id": r.get("agent_id"),
+                   "partial": bool(r.get("partial")), **{k: int(r.get(k) or 0) for k in TOKENS}}
+            epoch(rec["ts"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        key = rec["agent_id"]
+        if isinstance(key, str) and key in where:
+            out[where[key]] = rec
+            continue
+        if isinstance(key, str) and key:
+            where[key] = len(out)
+        out.append(rec)
+    return out
+
+
+def agent_intervals(events: list[dict], last_activity: str | None) -> list[tuple[str, int, int]]:
+    """(role, start, end) in epoch seconds for each agent attempt, replayed from start/finish events.
+    One run never has two agents of the same type at once, so starts and finishes pair by type."""
+    open_: dict[str, int] = {}
+    out: list[tuple[str, int, int]] = []
+    for e in events:
+        kind = e.get("kind")
+        if kind not in ("agent_started", "agent_finished"):
+            continue
+        try:
+            t = epoch(e["ts"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        role = str(e.get("detail", "")).split(":", 1)[-1]
+        if kind == "agent_started":
+            if role in open_:                  # restarted: the earlier attempt ends now
+                out.append((role, open_[role], max(open_[role], t)))
+            open_[role] = t
+        elif role in open_:
+            start = open_.pop(role)
+            out.append((role, start, max(start, t)))
+    try:
+        end = epoch(last_activity) if last_activity else None
+    except ValueError:
+        end = None
+    for role, start in open_.items():
+        out.append((role, start, max(start, end if end is not None else start)))
+    return sorted(out, key=lambda x: (x[1], x[2]))
+
+
+def union_seconds(intervals: list[tuple[str, int, int]]) -> int:
+    total, cur = 0, None
+    for _, start, end in sorted(intervals, key=lambda x: x[1]):
+        if cur and start <= cur[1]:
+            cur[1] = max(cur[1], end)
+            continue
+        if cur:
+            total += cur[1] - cur[0]
+        cur = [start, end]
+    return total + (cur[1] - cur[0] if cur else 0)
+
+
+def spend(run: fl.Run, events: list[dict], s: dict) -> dict:
+    """Agent time and tokens. Fixed between file changes: elapsed time is left to the client."""
+    intervals = agent_intervals(events, s.get("last_activity"))
+    records = usage(run)
+    roles: dict[str, dict] = {}
+    first: dict[str, int] = {}
+
+    def role(name: str, at: int) -> dict:
+        first[name] = min(first.get(name, at), at)
+        return roles.setdefault(name, {"role": name, "stage": ROLE_STAGE.get(name), "runs": 0, "seconds": 0,
+                                       "tokens": None})
+
+    for name, start, end in intervals:
+        r = role(name, start)
+        r["runs"] += 1
+        r["seconds"] += end - start
+    for rec in records:
+        r = role(rec["agent"].split(":", 1)[-1], epoch(rec["ts"]))
+        r["tokens"] = {k: (r["tokens"] or {}).get(k, 0) + rec[k] for k in TOKENS}
+    tokens = None
+    if records:
+        tokens = {k: sum(rec[k] for rec in records) for k in TOKENS}
+        tokens.update(agents=len(records), partial=any(rec["partial"] for rec in records))
+    order = sorted(roles, key=lambda n: (STAGE_RANK.get(roles[n]["stage"], len(STAGE_RANK)), first[n]))
+    return {"started": s.get("created"),
+            "ended": (s.get("pr") or {}).get("merged") or run.meta.get("cancelled"),
+            "agent_seconds": union_seconds(intervals),
+            "tokens": tokens,
+            "roles": [roles[n] for n in order]}
 
 
 def gates(run: fl.Run, s: dict) -> list[dict]:
@@ -269,5 +377,6 @@ def describe(run: fl.Run) -> dict:
     s["criteria"] = criteria(run, s)
     s["timeline"] = timeline(run, events, column, bool(run.data("questions.json")))
     s["merged_at"] = (s["pr"] or {}).get("merged")
+    s["spend"] = spend(run, events, s)
     s.pop("events", None)
     return s

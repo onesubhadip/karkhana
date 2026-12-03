@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -145,6 +146,66 @@ def log_activity(store: fl.Store, run: fl.Run, who: str, text: str):
             f.write(json.dumps({"ts": fl.now(), "who": who, "text": text}) + "\n")
 
 
+USAGE_FIELDS = (("input", "input_tokens"), ("output", "output_tokens"),
+                ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))
+
+
+def transcript_for(ev: dict) -> Path | None:
+    """The finished subagent's own transcript: given directly, or beside its session's transcript."""
+    given = ev.get("agent_transcript_path")
+    if given and Path(given).is_file():
+        return Path(given)
+    session, agent_id = ev.get("transcript_path"), ev.get("agent_id")
+    if session and agent_id:
+        p = Path(session).with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
+        if p.is_file():
+            return p
+    return None
+
+
+def read_usage(path: Path, budget: float = 5.0) -> dict | None:
+    """Token totals of a transcript. Claude Code writes one line per content block, each carrying the
+    whole message's usage, so every message id is counted once. Only numbers leave this function."""
+    amount = lambda v: v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0  # noqa: E731
+    deadline = time.monotonic() + budget
+    seen: dict[tuple, dict] = {}
+    partial = False
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for n, line in enumerate(f):
+            if time.monotonic() > deadline:
+                partial = True
+                break
+            if '"usage"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            msg = rec.get("message") if isinstance(rec, dict) and rec.get("type") == "assistant" else None
+            if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+                continue
+            seen[("id", str(msg["id"])) if msg.get("id") else ("line", n)] = msg["usage"]
+    if not seen:
+        return None
+    out = {name: sum(amount(u.get(key)) for u in seen.values()) for name, key in USAGE_FIELDS}
+    out["messages"] = len(seen)
+    if partial:
+        out["partial"] = True
+    return out
+
+
+def record_usage(run: fl.Run, ev: dict):
+    path = transcript_for(ev)
+    totals = read_usage(path) if path else None
+    if not totals:
+        return                        # nothing recorded reads as "not recorded", never as zero
+    rec = {"ts": fl.now(), "agent": ev.get("agent_type"),
+           "agent_id": str(ev["agent_id"]) if ev.get("agent_id") else None, **totals}
+    # One short line per write with O_APPEND, like Run.event.
+    with (run.dir / "usage.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
 def track(ev: dict, store: fl.Store):
     run = store.run_for_worktree()
     if not run:
@@ -165,6 +226,11 @@ def track(ev: dict, store: fl.Store):
                 active.pop(key, None)
             fl.write_json(run.dir / "active.json", active)
         run.event("agent_started" if kind == "SubagentStart" else "agent_finished", agent)
+        if kind == "SubagentStop":
+            try:
+                record_usage(run, ev)
+            except Exception:
+                pass                  # token figures are a nice-to-have; never fail the hook for them
 
 
 def main() -> int:
