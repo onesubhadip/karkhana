@@ -1415,6 +1415,39 @@ class Routing(Base):
         self.assertEqual(self.quick(bare), q)
         self.assertEqual(["risk path changed: hooks/x.sh"], q["reasons"])
 
+    def test_triage_shows_quick_lane(self):
+        run, wt = self.new()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        t = json.loads(self.f("triage", run).stdout)
+        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan", "quick_lane"}, set(t))
+        self.assertEqual((True, []), (t["quick_lane"]["eligible"], t["quick_lane"]["reasons"]))
+        self.assertEqual(["src/B.java"], t["files"])
+
+    def test_next_output_has_no_routing_data(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        out = self.f("next", run).stdout
+        n = json.loads(out)
+        self.assertEqual("review", n["stage"], n)
+        for text in (out, n.get("prompt", "")):
+            self.assertNotIn("quick_lane", text)
+            self.assertNotIn('"lane"', text)
+            self.assertNotIn('\\"lane\\"', text)
+            self.assertNotIn("follow_up", text)
+        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan"}, set(n["triage"]))
+
+    def test_summary_exposes_lane_and_quick_lane(self):
+        run, wt = self.new()
+        s = self.store().run(run).summary()
+        self.assertEqual(("full", None, None), (s["lane"], s["follow_up"], s["quick_lane"]))
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        s = self.store().run(run).summary()
+        self.assertEqual("full", s["lane"])
+        self.assertEqual({"eligible": False, "reasons": ["risk path changed: hooks/x.sh"],
+                          "changed_lines": 1, "max_changed_lines": 60}, s["quick_lane"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

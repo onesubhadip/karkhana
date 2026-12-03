@@ -1240,9 +1240,9 @@ class Run:
     def summary(self) -> dict:
         n = self.next()
         head = self.head() if self.wt.exists() else None
-        triage = stat = None
+        triage = stat = quick = None
         if head and head != self.meta["base_sha"]:
-            triage, stat = self.triage(), self.diffstat()
+            triage, stat, quick = self.triage(), self.diffstat(), self.quick_lane()
         plan_reviews = self.data("plan-reviews.json", [])
         events = self.events(limit=40)
         return {
@@ -1252,7 +1252,7 @@ class Run:
             "plan_review": plan_reviews[-1] if plan_reviews else None,
             "verify": self.verification(head) if head else None,
             "reviews": self.reviews_at(head) if head else {},
-            "triage": triage, "diffstat": stat, "pr": self.data("pr.json"),
+            "triage": triage, "diffstat": stat, "quick_lane": quick, "pr": self.data("pr.json"),
             "ticket": self.data("ticket.json") or ({"key": self.meta["ticket"], "pending": True} if self.meta.get("ticket") else None),
             "events": events,
             "active_agents": list(read_json(self.dir / "active.json", {}).values()),
