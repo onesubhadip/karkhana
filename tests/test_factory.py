@@ -31,6 +31,8 @@ REPORT = "## Changes\nbuilt\n## Tests run\n./gradlew test: ok\n"
 OK = {"verdict": "approve", "summary": "fine", "findings": []}
 BAD = {"verdict": "changes_requested", "summary": "no",
        "findings": [{"severity": "major", "title": "bug", "detail": "null input -> NPE"}]}
+QUICK_CRITERIA = ["greet() returns hello", "greet is covered by a test"]
+QUICK_INTAKE = "Add a greeting helper to src.\n\n## Acceptance criteria\n" + "".join(f"- {c}\n" for c in QUICK_CRITERIA)
 
 
 def verdict_for(reviewer, v, n_criteria=1):
@@ -1411,7 +1413,7 @@ class Routing(Base):
         first, _ = self.new()
         r = store.create_run("t", "please add a thing", fetch=False, follow_up=first)
         self.assertEqual((first, "full"), (r.follow_up, r.lane))
-        self.assertEqual("quick", store.create_run("q", "please add a thing", fetch=False, lane="quick").lane)
+        self.assertEqual("quick", store.create_run("q", QUICK_INTAKE, fetch=False, lane="quick").lane)
 
     def quick(self, run):
         return self.store().run(run).quick_lane()
@@ -1741,6 +1743,81 @@ class Routing(Base):
         self.assertEqual("full", s["lane"])
         self.assertEqual({"eligible": False, "reasons": ["risk path changed: hooks/x.sh"],
                           "changed_lines": 1, "max_changed_lines": 60}, s["quick_lane"])
+
+
+class QuickLane(Base):
+    PLAN_STAGES = {"discovery", "awaiting_input", "spec", "plan_review", "awaiting_plan_approval", "plan_stuck"}
+
+    def store(self):
+        return fl.Store(str(self.repo))
+
+    def new_quick(self, title="quick thing", intake=QUICK_INTAKE):
+        d = json.loads(self.f("new", "--title", title, "--quick", stdin=intake).stdout)
+        return d["run"], Path(d["worktree"])
+
+    def run_dir(self, run):
+        return self.repo / ".git" / "factory" / "runs" / run
+
+    def meta(self, run):
+        return json.loads((self.run_dir(run) / "run.json").read_text())
+
+    def events(self, run, kind):
+        return [e for e in self.store().run(run).events() if e["kind"] == kind]
+
+    def lines(self, n):
+        return "".join(f"line {i}\n" for i in range(n))
+
+    def test_quick_intake_criteria_parsing(self):
+        text = ("Make it better.\n\n"
+                "### ACCEPTANCE CRITERIA:\n"
+                "- dash item\n"
+                "* star item\n"
+                "+ plus item\n"
+                "1. numbered dot\n"
+                "2) numbered paren\n"
+                "- wrapped item\n"
+                "  that continues here\n"
+                "    and here\n"
+                "-   \n"
+                "## Notes\n"
+                "- not a criterion\n")
+        self.assertEqual(["dash item", "star item", "plus item", "numbered dot", "numbered paren",
+                          "wrapped item that continues here and here"], fl.intake_criteria(text))
+        self.assertEqual([], fl.intake_criteria("just words\n- a bullet\n"))
+        self.assertEqual(["x"], fl.intake_criteria("# Acceptance Criteria\n- x\n# Acceptance criteria\n- y\n"))
+        self.assertEqual(QUICK_CRITERIA, fl.check_quick_intake(QUICK_INTAKE))
+
+    def test_new_quick_rejects_vague_requests(self):
+        many = "Do many things.\n\n## Acceptance criteria\n" + "".join(f"- thing {i}\n" for i in range(16))
+        cases = [
+            ("empty", "", ["request is empty"]),
+            ("one line", "please add a thing", ["Acceptance criteria"]),
+            ("description only", "Add a greeting helper.\nIt says hello.\n", ["Acceptance criteria"]),
+            ("heading without bullets", "Add it.\n\n## Acceptance criteria\nit works\n", ["Acceptance criteria"]),
+            ("criteria only", "## Acceptance criteria\n- it works\n", ["description"]),
+            ("headings only", "# Title\n## Acceptance criteria\n", ["description", "Acceptance criteria"]),
+            ("16 bullets", many, ["16", "split"]),
+        ]
+        for name, intake, words in cases:
+            with self.subTest(name):
+                p = self.f("new", "--title", name, "--quick", stdin=intake, ok=False)
+                self.assertNotEqual(0, p.returncode)
+                for w in words:
+                    self.assertIn(w, p.stderr)
+                runs = self.repo / ".git" / "factory" / "runs"
+                self.assertEqual([], list(runs.iterdir()) if runs.exists() else [])
+                wts = self.repo / ".claude" / "worktrees"
+                self.assertEqual([], list(wts.glob("factory-*")) if wts.exists() else [])
+                self.assertEqual("", sh(["git", "branch", "--list", "factory/*"], self.repo).stdout.strip())
+        with self.assertRaises(fl.FactoryError):
+            self.store().create_run("t", "please add a thing", fetch=False, lane="quick")
+        self.assertEqual("full", self.store().create_run("t", "please add a thing", fetch=False).lane)
+
+    def test_new_quick_hidden_from_help(self):
+        self.assertNotIn("--quick", self.f("new", "--help").stdout)
+        run, _ = self.new_quick()
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual("full", self.meta(self.new()[0])["lane"])
 
 
 if __name__ == "__main__":

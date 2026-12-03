@@ -52,6 +52,7 @@ def parser():
     n.add_argument("--base")
     n.add_argument("--ticket", help="link an existing ticket, e.g. PRICE-123, instead of creating one")
     n.add_argument("--launch", action="store_true", help="also start a background Claude session")
+    n.add_argument("--quick", action="store_true", help=argparse.SUPPRESS)
     for name in ("next", "verify", "pr", "triage", "ticket", "clean"):
         x = s.add_parser(name)
         x.add_argument("run")
@@ -210,7 +211,8 @@ def main(argv) -> int:
         elif a.cmd == "doctor":
             return doctor(store, a.offline)
         elif a.cmd == "new":
-            run = store.create_run(a.title, read_input(a.intake), base=a.base, ticket=a.ticket)
+            run = store.create_run(a.title, read_input(a.intake), base=a.base, ticket=a.ticket,
+                                   lane="quick" if a.quick else "full")
             out({"run": run.id, "worktree": str(run.wt), "branch": run.meta["branch"], "ticket": a.ticket})
             if a.launch:
                 launch(run, True)

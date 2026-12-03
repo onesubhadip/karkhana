@@ -501,6 +501,8 @@ class Store:
             raise FactoryError("the request is empty; describe what should be built")
         if lane not in LANES:
             raise FactoryError("lane must be full or quick")
+        if lane == "quick":
+            check_quick_intake(intake)
         if follow_up is not None:
             self.run(follow_up)     # raises "unknown run: ..."
         start = base
@@ -564,6 +566,61 @@ def normalise_questions(raw) -> list[dict]:
 def headings(markdown: str) -> set[str]:
     return {re.sub(r"[^a-z -]", "", m.group(1).lower()).strip()
             for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", markdown, re.M)}
+
+
+_HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])(?:\s+(.*))?$")
+
+
+def _acceptance_section(text: str) -> tuple[int, int] | None:
+    """Line range (start, end) of the body under the first `Acceptance criteria` heading, or None."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = _HEADING.match(line)
+        if m and m.group(1).rstrip(":").strip().lower() == "acceptance criteria":
+            end = next((j for j in range(i + 1, len(lines)) if _HEADING.match(lines[j])), len(lines))
+            return i + 1, end
+    return None
+
+
+def intake_criteria(text: str) -> list[str]:
+    """The bullets under the intake's first `Acceptance criteria` heading (any level, any case,
+    optional trailing colon), up to the next heading. An indented non-bullet line continues the
+    bullet before it. The quick lane uses these as its acceptance criteria."""
+    span = _acceptance_section(text)
+    if span is None:
+        return []
+    items, current = [], None
+    for line in text.splitlines()[span[0]:span[1]]:
+        m = _BULLET.match(line)
+        if m:
+            current = [(m.group(1) or "").strip()]
+            items.append(current)
+        elif line.strip() and line[:1].isspace() and current is not None:
+            current.append(line.strip())
+        elif line.strip():
+            current = None
+    return [s for s in (" ".join(p for p in item if p).strip() for item in items) if s]
+
+
+def check_quick_intake(text: str) -> list[str]:
+    """The concreteness floor of the quick lane: a description, and 1 to 15 acceptance bullets.
+    Returns the criteria, or raises naming everything that is missing."""
+    span = _acceptance_section(text) or (0, 0)
+    lines = text.splitlines()
+    described = any(line.strip() and not _HEADING.match(line)
+                    for i, line in enumerate(lines) if not span[0] <= i < span[1])
+    criteria = intake_criteria(text)
+    missing = []
+    if not described:
+        missing.append("a description of the change (text outside the headings and the acceptance criteria)")
+    if not criteria:
+        missing.append("an '## Acceptance criteria' heading with at least one bullet")
+    if len(criteria) > 15:
+        missing.append(f"at most 15 acceptance criteria, not {len(criteria)}: split the work with /factory:epic")
+    if missing:
+        raise FactoryError("the quick lane needs a concrete request; it is missing " + "; ".join(missing))
+    return criteria
 
 
 class Run:
