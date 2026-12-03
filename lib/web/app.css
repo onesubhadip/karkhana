@@ -256,6 +256,18 @@ a.chip:hover { color: var(--ink); border-color: var(--line-strong); }
 .split b { color: var(--ink); font-weight: 600; }
 .split i { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 2px; background: var(--c); vertical-align: -1px; }
 
+/* spend: agent tokens and time */
+.spend { white-space: nowrap; }
+.spend.wide { white-space: nowrap; }
+.spend.wide .none { color: var(--quiet); }
+.runs .spend .sub { margin-top: 2px; }
+.spend-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.spend-table th, .spend-table td { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.spend-table thead th { font-size: 12px; font-weight: 500; color: var(--quiet); }
+.spend-table tfoot th, .spend-table tfoot td { font-weight: 600; border-bottom: 0; }
+.spend-table .n { text-align: right; }
+.spend-note { margin-top: 10px; }
+
 /* ---------------------------------------------------------------- inbox */
 .inbox { max-width: 920px; margin: 0 auto; padding: 22px 18px 60px; display: flex; flex-direction: column; gap: 14px; }
 .inbox > h2 { font-size: 20px; font-weight: 600; letter-spacing: -.015em; }
