@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import test_factory as t
 
@@ -45,6 +46,11 @@ Quotes respect a per-counterparty limit, and every rejection is visible downstre
 ## Performance
 The hot path must stay **allocation free**. No locks on the quoting thread.
 """
+# Made-up token figures (input, output, cache read, cache write) for the fake agents.
+TOKENS = {"analyst": (2100, 6400, 182000, 38000), "planner": (1500, 11800, 240000, 26000),
+          "plan-reviewer": (900, 3100, 96000, 14000), "builder": (4200, 31500, 1260000, 88000),
+          "code-reviewer": (1300, 5200, 210000, 21000), "security-reviewer": (1100, 4300, 175000, 19000),
+          "jvm-reviewer": (800, 3900, 120000, 16000)}
 TRACKER = "#!/bin/sh\nn=$(cat .jira-n 2>/dev/null || echo 140); n=$((n+1)); echo $n > .jira-n\necho PRICE-$n https://jira.example.com/browse/PRICE-$n\n"
 
 
@@ -79,8 +85,26 @@ class Story(t.Base):
     def start(self, run, agent):
         self.hook(run, "SubagentStart", agent)
 
-    def stop(self, run, agent):
-        self.hook(run, "SubagentStop", agent)
+    def stop(self, run, agent, tokens=None):
+        """With tokens, the agent leaves a transcript as Claude Code writes it: one line per content
+        block, so its first message appears twice and must be counted once."""
+        kw = {}
+        if tokens:
+            half = [n // 2 for n in tokens]
+            rest = [n - h for n, h in zip(tokens, half)]
+            first = t.assistant(f"msg_{run}_{agent}_1", *half, text="Reading the code")
+            path = Path(self.tmp.name) / "transcripts" / f"{run}-{agent}-{time.monotonic_ns()}.jsonl"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("\n".join([first, first, t.assistant(f"msg_{run}_{agent}_2", *rest)]) + "\n")
+            kw["agent_transcript_path"] = str(path)
+        self.hook(run, "SubagentStop", agent, **kw)
+
+    def worked(self, run, agent, *steps):
+        """An agent that starts, does its steps and finishes, leaving its token figures."""
+        self.start(run, agent)
+        for step in steps:
+            step()
+        self.stop(run, agent, TOKENS[agent])
 
     def tool(self, run, agent, tool, **inp):
         self.hook(run, "PostToolUse", agent, tool_name=tool, tool_input=inp)
@@ -93,10 +117,15 @@ class Story(t.Base):
     def write_spec(self, run, title):
         self.spec(run, self.wts[run], SPEC.format(title=title))
 
-    def ready_for_approval(self, run, title):
-        self.discover(run)
-        self.write_spec(run, title)
-        self.plan_review(run)
+    def ready_for_approval(self, run, title, spent=False):
+        if not spent:
+            self.discover(run)
+            self.write_spec(run, title)
+            self.plan_review(run)
+            return
+        self.worked(run, "analyst", lambda: self.discover(run))
+        self.worked(run, "planner", lambda: self.write_spec(run, title))
+        self.worked(run, "plan-reviewer", lambda: self.plan_review(run))
 
     def approve_plan(self, run):
         self.human(self.nxt(run)["approval_command"])
@@ -107,7 +136,7 @@ class Story(t.Base):
         self.report(run, self.wts[run])
 
     def verdict(self, run, who, verdict=t.OK):
-        self.stop(run, f"{who}-reviewer")
+        self.stop(run, f"{who}-reviewer", TOKENS[f"{who}-reviewer"])
         self.f("review", run, who, self.store().run(run).head()[:12], stdin=json.dumps(t.verdict_for(who, verdict)))
 
     def store(self):
@@ -126,19 +155,22 @@ class Story(t.Base):
     def seed(self):
         r = self.r = {}
         r["merged"] = self.feature("Stop duplicate fills after a venue reconnect")
-        self.ready_for_approval(r["merged"], "Duplicate fills")
+        self.ready_for_approval(r["merged"], "Duplicate fills", spent=True)
         self.approve_plan(r["merged"])
-        self.build(r["merged"], "Dedup", "class Dedup {}\n")
+        self.worked(r["merged"], "builder", lambda: self.build(r["merged"], "Dedup", "class Dedup {}\n"))
         self.f("verify", r["merged"])
+        for who in ("code", "security"):
+            self.worked(r["merged"], f"{who}-reviewer")
         self.review_all(r["merged"])
         self.f("pr", r["merged"])
         self.human(self.nxt(r["merged"])["approval_command"])
         self.backdate(r["merged"], 190)
 
         r["throttle"] = self.feature("Throttle RFQ auto-quoting per counterparty")
-        self.ready_for_approval(r["throttle"], "RFQ throttling")
+        self.ready_for_approval(r["throttle"], "RFQ throttling", spent=True)
         self.approve_plan(r["throttle"])
-        self.build(r["throttle"], "Throttle", "class Throttle { synchronized void onQuote() {} }\n")
+        self.worked(r["throttle"], "builder",
+                    lambda: self.build(r["throttle"], "Throttle", "class Throttle { synchronized void onQuote() {} }\n"))
         self.f("verify", r["throttle"])
         self.backdate(r["throttle"], 14)
         for who in ("code", "security", "jvm"):
@@ -157,7 +189,7 @@ class Story(t.Base):
         self.backdate(r["accrued"], 41)
 
         r["cache"] = self.feature("Cache day-count conventions in pricing")
-        self.ready_for_approval(r["cache"], "Day-count cache")
+        self.ready_for_approval(r["cache"], "Day-count cache", spent=True)
         self.approve_plan(r["cache"])
         self.backdate(r["cache"], 9)
         self.start(r["cache"], "builder")
@@ -198,7 +230,7 @@ class Story(t.Base):
                        self.tool(r["search"], "builder", "Write", file_path="src/EntitySearch.java"))
         yield lambda: self.verdict(r["throttle"], "jvm")
         yield lambda: self.f("pr", r["throttle"])
-        yield lambda: (self.stop(r["cache"], "builder"), self.build(r["cache"], "DayCountCache", "class DayCountCache {}\n"))
+        yield lambda: (self.stop(r["cache"], "builder", TOKENS["builder"]), self.build(r["cache"], "DayCountCache", "class DayCountCache {}\n"))
         yield "verify"
         yield lambda: [self.start(r["cache"], f"{w}-reviewer") for w in ("code", "security")]
         yield lambda: (self.f("submit", r["accrued"], "answers", stdin="From reference data. Show zero."),
