@@ -30,6 +30,7 @@ SPEC_SECTIONS = {
     "Goal": r"^goals?\b", "Non-goals": r"non-?goals?|out of scope", "Design": r"design|approach",
     "Tasks": r"tasks|implementation steps", "Test plan": r"test(ing)? plan|tests",
 }
+LANES = ("full", "quick")
 # Events that mean the run moved forward. Agent attempts are counted since the last one.
 PROGRESS = {"created", "submitted", "plan_review", "review", "verify", "approved", "feedback",
             "pr", "ticket", "merged"}
@@ -65,6 +66,48 @@ DEFAULT_CONFIG = {
         "command": {"create": [], "event": []},
     },
     "epic": {"max_active": 3},
+    # Smart routing. Matching rules: risk_paths and path_globs use path_matches(); dependency_files
+    # match a file's basename with fnmatch, or its full path with path_matches().
+    "routing": {
+        "quick_lane": {
+            "max_changed_lines": 60,
+            "risk_paths": [
+                ".claude/factory.json", "lib/hooks.py", "hooks/",
+                ".github/", ".gitlab-ci.yml", ".circleci/", ".buildkite/", "Jenkinsfile", "azure-pipelines.yml",
+                "auth/", "*/auth/*", "*/auth*", "*/Auth*",
+                "migrations/", "*/migrations/*", "*/migration/*", "db/migrate/", "*/db/migrate/*",
+            ],
+            "dependency_files": [
+                "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+                "requirements*.txt", "Pipfile", "Pipfile.lock", "pyproject.toml", "poetry.lock", "uv.lock",
+                "setup.py", "setup.cfg", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle",
+                "settings.gradle.kts", "gradle.lockfile", "libs.versions.toml", "go.mod", "go.sum",
+                "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "composer.json", "composer.lock",
+                "*.csproj", "packages.lock.json",
+            ],
+        },
+        # Reserved for routing; defined and validated, not used yet.
+        "security_review": {
+            "path_globs": ["hooks/", "lib/hooks.py", ".claude/", ".github/", "auth/", "*/auth/*",
+                           "*/security/*", "*/crypto/*"],
+            "content_signals": [
+                # subprocess
+                r"\bsubprocess\b", r"\bos\.system\b", r"\bPopen\b", r"\bProcessBuilder\b",
+                r"\bRuntime\.getRuntime\(\)\.exec\b", r"\bshell\s*=\s*True\b", r"\bexec(Sync|File)?\(",
+                # file I/O
+                r"\bopen\(", r"\.(read|write)_(text|bytes)\(", r"\bFiles\.\w+\(", r"\bFile(Input|Output)Stream\b",
+                r"\bfs\.\w+\(",
+                # network I/O
+                r"\burllib\b", r"\brequests\.\w+\(", r"\bhttp\.client\b", r"\bsocket\b", r"\bfetch\(",
+                r"\bHttpClient\b", r"\bURLConnection\b",
+                # hooks
+                r"\bhookSpecificOutput\b", r"\b(PreToolUse|PostToolUse|UserPromptSubmit)\b",
+                # input parsing
+                r"\bjson\.loads?\(", r"\bpickle\.loads?\(", r"\byaml\.(unsafe_)?load\(", r"\beval\(",
+                r"\bJSON\.parse\(", r"\bObjectMapper\b", r"\b[Dd]eserializ\w*",
+            ],
+        },
+    },
 }
 
 
@@ -242,7 +285,43 @@ def check_config(cfg: dict) -> list[str]:
         want(bool(tr.get("command", {}).get("create")), "tracker.provider is command, so tracker.command.create must be set")
     want(isinstance(cfg.get("epic", {}).get("max_active"), int) and cfg["epic"]["max_active"] > 0,
          "epic.max_active must be a positive whole number")
+    check_routing(cfg.get("routing"), want)
     return bad
+
+
+def check_routing(routing, want):
+    """The routing section's problems, reported through check_config()'s want()."""
+    if not isinstance(routing, dict):
+        want(False, "routing must be an object with quick_lane and security_review")
+        return
+
+    def globs(section, key):
+        v = section.get(key)
+        return isinstance(v, list) and all(isinstance(g, str) and g for g in v)
+
+    quick = routing.get("quick_lane")
+    if isinstance(quick, dict):
+        n = quick.get("max_changed_lines")
+        want(isinstance(n, int) and not isinstance(n, bool) and n > 0,
+             "routing.quick_lane.max_changed_lines must be a positive whole number")
+        for key in ("risk_paths", "dependency_files"):
+            want(globs(quick, key), f"routing.quick_lane.{key} must be a list of path globs")
+    else:
+        want(False, "routing.quick_lane must be an object")
+    sec = routing.get("security_review")
+    if isinstance(sec, dict):
+        want(globs(sec, "path_globs"), "routing.security_review.path_globs must be a list of path globs")
+        signals = sec.get("content_signals")
+        if globs(sec, "content_signals"):
+            for p in signals:
+                try:
+                    re.compile(p)
+                except re.error as e:
+                    want(False, f"routing.security_review.content_signals has an invalid regular expression {p!r}: {e}")
+        else:
+            want(False, "routing.security_review.content_signals must be a list of regular expressions")
+    else:
+        want(False, "routing.security_review must be an object")
 
 
 # --------------------------------------------------------------------------- store
@@ -364,7 +443,8 @@ class Store:
             n += 1
 
     def create_run(self, title: str, intake: str, base: str | None = None, epic=None, item=None,
-                   fetch=True, ticket: str | None = None) -> "Run":
+                   fetch=True, ticket: str | None = None, lane: str = "full",
+                   follow_up: str | None = None) -> "Run":
         cfg = self.config()
         base = base or cfg["base_branch"]
         # Before anything is fetched or created, so a refused base leaves nothing behind.
@@ -374,6 +454,10 @@ class Store:
             raise FactoryError(f"{ticket!r} does not look like a ticket key such as PRICE-123")
         if not intake.strip():
             raise FactoryError("the request is empty; describe what should be built")
+        if lane not in LANES:
+            raise FactoryError("lane must be full or quick")
+        if follow_up is not None:
+            self.run(follow_up)     # raises "unknown run: ..."
         start = base
         # Network outside the lock, so a slow fetch never blocks other factories starting.
         if fetch and remotes:
@@ -393,6 +477,7 @@ class Store:
             write_json(d / "run.json", {
                 "id": run_id, "title": title, "branch": branch, "base": base, "base_sha": base_sha,
                 "worktree": str(wt), "epic": epic, "item": item, "created": now(), "ticket": ticket,
+                "lane": lane, "follow_up": follow_up,
             })
             write_text(d / "artifacts" / "intake.md", intake.strip() + "\n")
         r = Run(self, run_id)
@@ -446,6 +531,31 @@ class Run:
     @property
     def wt(self) -> Path:
         return Path(self.meta["worktree"])
+
+    @property
+    def lane(self) -> str:
+        """The run's lane; runs from before lanes existed, and unknown values, are full."""
+        lane = self.meta.get("lane")
+        return lane if lane in LANES else "full"
+
+    @property
+    def follow_up(self) -> str | None:
+        return self.meta.get("follow_up")
+
+    def set_lane(self, lane: str, reasons: list[str]) -> bool:
+        """Move the run to another lane, recorded as a `rerouted` event. False when it is already there."""
+        if lane not in LANES:
+            raise FactoryError("lane must be full or quick")
+        if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) for r in reasons):
+            raise FactoryError("a lane change needs a non-empty list of reasons")
+        with self.locked():
+            self.meta = read_json(self.dir / "run.json")
+            old = self.lane
+            if lane == old:
+                return False
+            self.update(lane=lane)
+            self.event("rerouted", f"{old} -> {lane}: " + "; ".join(reasons))
+        return True
 
     def locked(self):
         return self.store.lock(f"run-{self.id}")
@@ -663,6 +773,31 @@ class Run:
         drift = [f for f in files if not any(path_matches(f, p) for p in planned)]
         required = ["code", "security"] + (["jvm"] if reasons else [])
         return {"required": required, "jvm_reasons": reasons[:6], "files": files, "outside_plan": drift}
+
+    def quick_lane(self) -> dict:
+        """Whether the change qualifies for the quick lane, decided from `git diff base_sha..HEAD` alone.
+
+        One reason per broken limit: too many changed lines, each changed risk path, and each
+        dependency file with added lines. A rename counts as delete plus add, so a file moved out
+        of a risk path still matches its old path. Binary files count 0 lines but are still matched.
+        """
+        cfg = self.store.config()["routing"]["quick_lane"]
+        limit = cfg["max_changed_lines"]
+        out = git(["diff", "--numstat", "-z", "--no-renames", f"{self.meta['base_sha']}..HEAD"], self.wt)
+        rows = parse_numstat(out)
+        changed = sum((added or 0) + (removed or 0) for added, removed, _ in rows)
+        reasons = []
+        if changed > limit:
+            reasons.append(f"{changed} changed lines, over the limit of {limit}")
+        for _, _, f in rows:
+            if any(path_matches(f, p) for p in cfg["risk_paths"]):
+                reasons.append(f"risk path changed: {f}")
+        for added, _, f in rows:
+            name = f.rsplit("/", 1)[-1]
+            if (added is None or added > 0) and any(fnmatch.fnmatch(name, g) or path_matches(f, g)
+                                                    for g in cfg["dependency_files"]):
+                reasons.append(f"new dependency: lines added to {f}")
+        return {"eligible": not reasons, "reasons": reasons, "changed_lines": changed, "max_changed_lines": limit}
 
     # verification ----------------------------------------------------------
     def verification(self, head: str):
@@ -1105,18 +1240,19 @@ class Run:
     def summary(self) -> dict:
         n = self.next()
         head = self.head() if self.wt.exists() else None
-        triage = stat = None
+        triage = stat = quick = None
         if head and head != self.meta["base_sha"]:
-            triage, stat = self.triage(), self.diffstat()
+            triage, stat, quick = self.triage(), self.diffstat(), self.quick_lane()
         plan_reviews = self.data("plan-reviews.json", [])
         events = self.events(limit=40)
         return {
             **{k: self.meta.get(k) for k in ("id", "title", "branch", "worktree", "epic", "item", "created")},
+            "lane": self.lane, "follow_up": self.follow_up,
             "next": n, "stage": n["stage"], "needs_human": bool(n.get("needs_human")),
             "plan_review": plan_reviews[-1] if plan_reviews else None,
             "verify": self.verification(head) if head else None,
             "reviews": self.reviews_at(head) if head else {},
-            "triage": triage, "diffstat": stat, "pr": self.data("pr.json"),
+            "triage": triage, "diffstat": stat, "quick_lane": quick, "pr": self.data("pr.json"),
             "ticket": self.data("ticket.json") or ({"key": self.meta["ticket"], "pending": True} if self.meta.get("ticket") else None),
             "events": events,
             "active_agents": list(read_json(self.dir / "active.json", {}).values()),
@@ -1151,6 +1287,18 @@ def run_shell(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
 def path_matches(path: str, pattern: str) -> bool:
     pattern = pattern.rstrip("/")
     return path == pattern or path.startswith(pattern + "/") or fnmatch.fnmatch(path, pattern)
+
+
+def parse_numstat(out: str) -> list[tuple[int | None, int | None, str]]:
+    """Records of `git diff --numstat -z --no-renames`: (added, removed, path); None for a binary file."""
+    rows = []
+    for record in out.split("\0"):
+        parts = record.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added, removed, path = parts
+        rows.append((None if added == "-" else int(added), None if removed == "-" else int(removed), path))
+    return rows
 
 
 def paths_overlap(a: list[str], b: list[str]) -> bool:

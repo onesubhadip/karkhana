@@ -1210,5 +1210,244 @@ class BaseName(Base):
         self.assertEqual("", sh(["git", "branch", "--list", "factory/*"], self.repo).stdout.strip())
 
 
+class Routing(Base):
+    def test_routing_defaults_are_valid(self):
+        self.assertEqual([], fl.check_config(fl.DEFAULT_CONFIG))
+        routing = fl.DEFAULT_CONFIG["routing"]
+        self.assertEqual({"max_changed_lines", "risk_paths", "dependency_files"}, set(routing["quick_lane"]))
+        self.assertEqual({"path_globs", "content_signals"}, set(routing["security_review"]))
+
+    def test_routing_config_rejects_wrong_types(self):
+        cases = [
+            ({"routing": None}, "routing must be an object"),
+            ({"routing": {"quick_lane": []}}, "routing.quick_lane must be an object"),
+            ({"routing": {"quick_lane": {"max_changed_lines": 0}}}, "routing.quick_lane.max_changed_lines"),
+            ({"routing": {"quick_lane": {"max_changed_lines": True}}}, "routing.quick_lane.max_changed_lines"),
+            ({"routing": {"quick_lane": {"max_changed_lines": "5"}}}, "routing.quick_lane.max_changed_lines"),
+            ({"routing": {"quick_lane": {"risk_paths": "hooks/"}}}, "routing.quick_lane.risk_paths"),
+            ({"routing": {"quick_lane": {"dependency_files": [""]}}}, "routing.quick_lane.dependency_files"),
+            ({"routing": {"security_review": {"path_globs": [1]}}}, "routing.security_review.path_globs"),
+            ({"routing": {"security_review": {"content_signals": "x"}}}, "routing.security_review.content_signals"),
+            ({"routing": {"security_review": {"content_signals": ["("]}}}, "routing.security_review.content_signals"),
+        ]
+        for over, says in cases:
+            problems = fl.check_config(fl.merge(fl.DEFAULT_CONFIG, over))
+            self.assertEqual(1, len(problems), (over, problems))
+            self.assertIn(says, problems[0], over)
+        bad_regex = fl.check_config(fl.merge(fl.DEFAULT_CONFIG,
+                                             {"routing": {"security_review": {"content_signals": ["("]}}}))
+        self.assertIn("'('", bad_regex[0])
+        self.assertIn("invalid regular expression", bad_regex[0])
+
+    def test_invalid_routing_config_is_explained(self):
+        self.configure(routing={"quick_lane": {"max_changed_lines": True}})
+        p = self.f("new", "--title", "x", stdin="y", ok=False)
+        self.assertNotEqual(0, p.returncode)
+        self.assertIn("routing.quick_lane.max_changed_lines", p.stderr)
+
+    def store(self):
+        return fl.Store(str(self.repo))
+
+    def test_new_run_has_full_lane_and_no_follow_up(self):
+        run, _ = self.new()
+        meta = json.loads((self.repo / ".git" / "factory" / "runs" / run / "run.json").read_text())
+        self.assertEqual("full", meta["lane"])
+        self.assertIn("follow_up", meta)
+        self.assertIsNone(meta["follow_up"])
+
+    def test_old_run_without_lane_reads_full(self):
+        run, _ = self.new()
+        path = self.repo / ".git" / "factory" / "runs" / run / "run.json"
+        meta = json.loads(path.read_text())
+        del meta["lane"], meta["follow_up"]
+        fl.write_json(path, meta)
+        r = self.store().run(run)
+        self.assertEqual("full", r.lane)
+        self.assertIsNone(r.follow_up)
+        s = json.loads(json.dumps(r.summary()))
+        self.assertEqual("full", s["lane"])
+        self.assertIsNone(s["follow_up"])
+
+    def test_set_lane_records_rerouted_event(self):
+        run, _ = self.new()
+        r = self.store().run(run)
+        self.assertTrue(r.set_lane("quick", ["small"]))
+        self.assertEqual("quick", self.store().run(run).meta["lane"])
+        self.assertEqual("quick", r.lane)
+        last = r.events()[-1]
+        self.assertEqual("rerouted", last["kind"])
+        self.assertIn("full -> quick: small", last["detail"])
+        count = len(r.events())
+        self.assertFalse(r.set_lane("quick", ["small"]))
+        self.assertEqual(count, len(r.events()))
+        for lane, reasons in (("fast", ["x"]), ("full", []), ("full", "why"), ("full", [1])):
+            with self.assertRaises(fl.FactoryError, msg=(lane, reasons)):
+                r.set_lane(lane, reasons)
+        self.assertEqual("quick", self.store().run(run).lane)
+        self.assertEqual(count, len(r.events()))
+
+    def test_create_run_rejects_bad_lane_and_unknown_follow_up(self):
+        store = self.store()
+        with self.assertRaises(fl.FactoryError) as e:
+            store.create_run("t", "please add a thing", fetch=False, lane="fast")
+        self.assertIn("lane must be full or quick", str(e.exception))
+        with self.assertRaises(fl.FactoryError) as e:
+            store.create_run("t", "please add a thing", fetch=False, follow_up="nope")
+        self.assertIn("unknown run: nope", str(e.exception))
+        runs = self.repo / ".git" / "factory" / "runs"
+        self.assertEqual([], list(runs.iterdir()) if runs.exists() else [])
+        wts = self.repo / ".claude" / "worktrees"
+        self.assertEqual([], list(wts.glob("factory-*")) if wts.exists() else [])
+        # A follow-up of an existing run is recorded.
+        first, _ = self.new()
+        r = store.create_run("t", "please add a thing", fetch=False, follow_up=first)
+        self.assertEqual((first, "full"), (r.follow_up, r.lane))
+        self.assertEqual("quick", store.create_run("q", "please add a thing", fetch=False, lane="quick").lane)
+
+    def quick(self, run):
+        return self.store().run(run).quick_lane()
+
+    def lines(self, n):
+        return "".join(f"line {i}\n" for i in range(n))
+
+    def main_commit(self, path, body):
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(body)
+        sh(["git", "add", "-A"], self.repo)
+        sh(["git", "commit", "-qm", path], self.repo)
+
+    def test_parse_numstat(self):
+        out = "3\t1\tsrc/A.java\0-\t-\tlogo.bin\0" "0\t2\tweird\tname .txt\0"
+        self.assertEqual([(3, 1, "src/A.java"), (None, None, "logo.bin"), (0, 2, "weird\tname .txt")],
+                         fl.parse_numstat(out))
+        self.assertEqual([], fl.parse_numstat(""))
+
+    def test_quick_lane_eligible_small_change(self):
+        run, wt = self.new()
+        self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 0, "max_changed_lines": 60},
+                         self.quick(run))
+        self.commit(wt, "src/B.java", "class B {\n  int x;\n}\n")
+        self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 3, "max_changed_lines": 60},
+                         self.quick(run))
+
+    def test_quick_lane_too_many_lines(self):
+        self.configure(routing={"quick_lane": {"max_changed_lines": 5}})
+        run, wt = self.new("too big")
+        self.commit(wt, "src/B.java", self.lines(6))
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual((6, 5), (q["changed_lines"], q["max_changed_lines"]))
+        self.assertEqual(1, len(q["reasons"]), q)
+        self.assertIn("6 changed lines", q["reasons"][0])
+        self.assertIn("limit of 5", q["reasons"][0])
+        run, wt = self.new("just fits")
+        self.commit(wt, "src/B.java", self.lines(5))
+        q = self.quick(run)
+        self.assertEqual((True, [], 5), (q["eligible"], q["reasons"], q["changed_lines"]))
+
+    def test_quick_lane_risk_path(self):
+        run, wt = self.new()
+        self.commit(wt, ".github/workflows/ci.yml", "on: push\n")
+        self.commit(wt, "services/api/auth/Login.java", "class Login {}\n")
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual(sorted(["risk path changed: .github/workflows/ci.yml",
+                                 "risk path changed: services/api/auth/Login.java"]), sorted(q["reasons"]))
+
+    def test_quick_lane_new_dependency(self):
+        run, wt = self.new("nested dependency")
+        self.commit(wt, "web/package.json", '{"dependencies": {"left-pad": "1.0.0"}}\n')
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual(["new dependency: lines added to web/package.json"], q["reasons"])
+        self.main_commit("requirements.txt", self.lines(4))
+        run, wt = self.new("drop dependency")
+        sh(["git", "rm", "-q", "requirements.txt"], wt)
+        sh(["git", "commit", "-qm", "drop"], wt)
+        q = self.quick(run)
+        self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 4, "max_changed_lines": 60}, q)
+
+    def test_quick_lane_reports_each_limit_separately(self):
+        self.configure(routing={"quick_lane": {"max_changed_lines": 2}})
+        run, wt = self.new()
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        self.commit(wt, "go.mod", "module x\n\nrequire y v1.0.0\n")
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual(3, len(q["reasons"]), q)
+        self.assertEqual(1, sum("4 changed lines, over the limit of 2" in r for r in q["reasons"]), q)
+        self.assertIn("risk path changed: hooks/x.sh", q["reasons"])
+        self.assertIn("new dependency: lines added to go.mod", q["reasons"])
+
+    def test_quick_lane_rename_and_binary(self):
+        self.main_commit("hooks/a.sh", "echo a\n")
+        run, wt = self.new()
+        sh(["git", "mv", "hooks/a.sh", "src/a.sh"], wt)
+        sh(["git", "commit", "-qm", "move"], wt)
+        q = self.quick(run)
+        self.assertEqual(["risk path changed: hooks/a.sh"], q["reasons"])
+        before = q["changed_lines"]
+        (wt / "src" / "logo.bin").write_bytes(b"\x89PNG\x00\x00\x01\xff" * 64)
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-qm", "logo"], wt)
+        q = self.quick(run)
+        self.assertEqual(before, q["changed_lines"])
+        self.assertEqual(["risk path changed: hooks/a.sh"], q["reasons"])
+
+    def test_quick_lane_binary_dependency_file_counts_as_new(self):
+        run, wt = self.new()
+        (wt / "go.sum").write_bytes(b"\x00\x01binary")
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-qm", "bin"], wt)
+        q = self.quick(run)
+        self.assertEqual((0, ["new dependency: lines added to go.sum"]), (q["changed_lines"], q["reasons"]))
+
+    def test_quick_lane_ignores_plan_and_reports(self):
+        planned, wt = self.to_build("planned")
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        bare, bare_wt = self.new("unplanned")
+        self.commit(bare_wt, "hooks/x.sh", "echo hi\n")
+        self.assertEqual(self.quick(bare), self.quick(planned))
+        self.report(planned, wt)
+        art = self.repo / ".git" / "factory" / "runs" / planned / "artifacts"
+        fl.write_json(art / "plan.json", {**PLAN, "touched_paths": ["hooks/"], "needs_jvm_review": True})
+        q = self.quick(planned)
+        self.assertEqual(self.quick(bare), q)
+        self.assertEqual(["risk path changed: hooks/x.sh"], q["reasons"])
+
+    def test_triage_shows_quick_lane(self):
+        run, wt = self.new()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        t = json.loads(self.f("triage", run).stdout)
+        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan", "quick_lane"}, set(t))
+        self.assertEqual((True, []), (t["quick_lane"]["eligible"], t["quick_lane"]["reasons"]))
+        self.assertEqual(["src/B.java"], t["files"])
+
+    def test_next_output_has_no_routing_data(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        out = self.f("next", run).stdout
+        n = json.loads(out)
+        self.assertEqual("review", n["stage"], n)
+        for text in (out, n.get("prompt", "")):
+            self.assertNotIn("quick_lane", text)
+            self.assertNotIn('"lane"', text)
+            self.assertNotIn('\\"lane\\"', text)
+            self.assertNotIn("follow_up", text)
+        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan"}, set(n["triage"]))
+
+    def test_summary_exposes_lane_and_quick_lane(self):
+        run, wt = self.new()
+        s = self.store().run(run).summary()
+        self.assertEqual(("full", None, None), (s["lane"], s["follow_up"], s["quick_lane"]))
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        s = self.store().run(run).summary()
+        self.assertEqual("full", s["lane"])
+        self.assertEqual({"eligible": False, "reasons": ["risk path changed: hooks/x.sh"],
+                          "changed_lines": 1, "max_changed_lines": 60}, s["quick_lane"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

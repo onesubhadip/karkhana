@@ -217,7 +217,9 @@ def main(argv) -> int:
         elif a.cmd == "next":
             out(store.run(a.run).next())
         elif a.cmd == "triage":
-            out(store.run(a.run).triage())
+            run = store.run(a.run)
+            # Not inside Run.triage(): that dict goes verbatim into `next` and the reviewer prompts.
+            out({**run.triage(), "quick_lane": run.quick_lane()})
         elif a.cmd == "ticket":
             import tracker
             out(tracker.ensure_ticket(store.run(a.run)))
