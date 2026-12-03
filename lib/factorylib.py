@@ -192,6 +192,25 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def plain_base(base: str, remotes: list[str]) -> str:
+    """The branch a base names: `origin/main` -> `main`; `feature/x` stays as it is.
+
+    Factory fetches from and opens pull requests against origin only, so a base qualified
+    by any other remote is refused instead of silently becoming origin's branch.
+    """
+    remote = max((r for r in remotes if r and base.startswith(r + "/")), key=len, default=None)
+    if remote is None:
+        return base
+    rest = base[len(remote) + 1:]
+    if not rest or rest == "HEAD":
+        raise FactoryError(f"base {base!r} does not name a branch; use a branch name such as main")
+    if remote != "origin":
+        raise FactoryError(f"base {base!r} names remote {remote!r}, but factory fetches from and opens "
+                           f"pull requests against origin; pass the branch name without the remote, "
+                           f"e.g. {rest!r}")
+    return rest
+
+
 def check_config(cfg: dict) -> list[str]:
     """Problems with a merged configuration, worded for the person who has to fix them."""
     bad = []
@@ -348,13 +367,16 @@ class Store:
                    fetch=True, ticket: str | None = None) -> "Run":
         cfg = self.config()
         base = base or cfg["base_branch"]
+        # Before anything is fetched or created, so a refused base leaves nothing behind.
+        remotes = git(["remote"], self.main, check=False).split()
+        base = plain_base(base, remotes)
         if ticket and not TICKET_KEY.fullmatch(ticket):
             raise FactoryError(f"{ticket!r} does not look like a ticket key such as PRICE-123")
         if not intake.strip():
             raise FactoryError("the request is empty; describe what should be built")
         start = base
         # Network outside the lock, so a slow fetch never blocks other factories starting.
-        if fetch and git(["remote"], self.main, check=False):
+        if fetch and remotes:
             git(["fetch", "--quiet", "origin", base], self.main, check=False)
             if git(["rev-parse", "--verify", "--quiet", f"origin/{base}"], self.main, check=False):
                 start = f"origin/{base}"
