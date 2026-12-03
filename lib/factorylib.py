@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -501,10 +502,14 @@ class Store:
             raise FactoryError("the request is empty; describe what should be built")
         if lane not in LANES:
             raise FactoryError("lane must be full or quick")
+        if follow_up is not None and lane == "quick":
+            raise FactoryError("a follow-up run inherits its parent's spec and cannot use the quick lane")
         if lane == "quick":
             check_quick_intake(intake)
+        parent = inherited = None
         if follow_up is not None:
-            self.run(follow_up)     # raises "unknown run: ..."
+            parent = self.run(follow_up)     # raises "unknown run: ..."
+            inherited = self._inheritable_spec(parent)
         start = base
         # Network outside the lock, so a slow fetch never blocks other factories starting.
         if fetch and remotes:
@@ -521,15 +526,44 @@ class Store:
             git(["worktree", "add", "-q", "-b", branch, str(wt), base_sha], self.main)
             (wt / WORK_DIR).mkdir(exist_ok=True)
             d = self.run_dir(run_id)
-            write_json(d / "run.json", {
+            meta = {
                 "id": run_id, "title": title, "branch": branch, "base": base, "base_sha": base_sha,
                 "worktree": str(wt), "epic": epic, "item": item, "created": now(), "ticket": ticket,
                 "lane": lane, "follow_up": follow_up,
-            })
+            }
+            if parent is not None:
+                meta["inherited_spec"] = inherited
+            write_json(d / "run.json", meta)
             write_text(d / "artifacts" / "intake.md", intake.strip() + "\n")
+            if parent is not None:
+                # Byte for byte, so the new run's spec_hash() equals inherited_spec.
+                for name in ("spec.md", "plan.json", "discovery.md", "questions.json", "answers.md"):
+                    if (parent.art / name).exists():
+                        shutil.copyfile(parent.art / name, d / "artifacts" / name)
         r = Run(self, run_id)
-        r.event("created", f"branch {branch} from {base}@{base_sha[:8]}" + (f", ticket {ticket}" if ticket else ""))
+        r.event("created", f"branch {branch} from {base}@{base_sha[:8]}" + (f", ticket {ticket}" if ticket else "")
+                + (f", follow-up of {follow_up}" if follow_up else ""))
         return r
+
+    @staticmethod
+    def _inheritable_spec(parent: "Run") -> str:
+        """The spec hash a follow-up of `parent` inherits. Refuses a parent that is not merged, has
+        no spec, or whose current spec was never approved or never built, because a follow-up skips
+        the plan gates on the strength of the parent's."""
+        stage = parent.next()["stage"]
+        if stage != "done":
+            raise FactoryError(f"run {parent.id} is at stage {stage}, not done; only a merged run can be followed up")
+        if parent.text("spec.md") is None or parent.data("plan.json") is None:
+            raise FactoryError(f"run {parent.id} has no spec to inherit; start a new run instead")
+        h = parent.spec_hash()
+        reviewed = any(v.get("spec_hash") == h and v.get("verdict") == "approve"
+                       for v in parent.data("plan-reviews.json", []))
+        if not (reviewed or parent.approvals(("awaiting_plan_approval", "plan_stuck"), h) or parent.inherits_spec(h)):
+            raise FactoryError(f"run {parent.id}'s current spec was never approved; start a new run instead")
+        build = parent.data("build.json") or {}
+        if build.get("key", build.get("spec_hash")) != h:
+            raise FactoryError(f"run {parent.id}'s current spec was never built; start a new run instead")
+        return h
 
     def _exclude(self):
         path = self.common / "info" / "exclude"
@@ -644,6 +678,14 @@ class Run:
     def follow_up(self) -> str | None:
         return self.meta.get("follow_up")
 
+    def inherits_spec(self, spec_hash=None) -> bool:
+        """True while this follow-up run's spec is still the one it inherited from its parent.
+        `spec_hash` saves reading the files again when the caller already has the current hash."""
+        inherited = self.meta.get("inherited_spec")
+        if not (self.follow_up and inherited):
+            return False
+        return (spec_hash if spec_hash is not None else self.spec_hash()) == inherited
+
     def set_lane(self, lane: str, reasons: list[str]) -> bool:
         """Move the run to another lane, recorded as a `rerouted` event. False when it is already there."""
         if lane not in LANES:
@@ -739,7 +781,13 @@ class Run:
     def acceptance(self) -> list[str]:
         if self.lane == "quick":
             return intake_criteria(self.text("intake.md") or "")
-        return self.data("plan.json", {}).get("acceptance_criteria", [])
+        criteria = list(self.data("plan.json", {}).get("acceptance_criteria", []))
+        if self.inherits_spec():
+            # The parent's criteria still hold, and the follow-up request adds its own. After a
+            # spec revision only the new plan counts: the planner folds the request into it.
+            criteria += [c for c in dict.fromkeys(intake_criteria(self.text("intake.md") or ""))
+                         if c not in criteria]
+        return criteria
 
     def build_key(self):
         """What a build report is bound to: the spec hash, or in the quick lane the intake (written
@@ -1084,8 +1132,13 @@ class Run:
 
         # 1. discovery and the second round of user input, and 2. spec and plan review. The quick
         # lane skips both: its intake is the spec, and a diff over its limits reroutes it to full.
+        # A follow-up skips both while its spec is the one it inherited, already approved and built
+        # in the parent run, unless the human sent that spec back with plan feedback.
         quick = self.lane == "quick"
-        if not quick:
+        spec_hash = self.spec_hash()
+        inherited = self.inherits_spec(spec_hash)
+        skip_plan = quick or (inherited and not self.open_feedback("plan", spec_hash))
+        if not skip_plan:
             if self.text("discovery.md") is None:
                 return agent("discovery", "factory:analyst")
             questions = self.questions()
@@ -1094,7 +1147,6 @@ class Run:
                             why=f"{len(questions)} question(s) from discovery")
 
             # 2. spec and independent plan review
-            spec_hash = self.spec_hash()
             if spec_hash is None:
                 return agent("spec", "factory:planner")
             reviews = self.data("plan-reviews.json", [])
@@ -1129,7 +1181,8 @@ class Run:
             return agent("build", "factory:builder",
                          reason="finish, commit and report" if dirty else
                          "implement the request in the intake (quick lane, no spec)" if quick else
-                         "implement the approved plan")
+                         "apply the follow-up request in the intake on top of the parent run's approved spec"
+                         if inherited else "implement the approved plan")
         notes = self.open_feedback("code", head)
         if notes:
             return agent("build", "factory:builder", reason="address human feedback", human_feedback=notes)
@@ -1250,9 +1303,12 @@ class Run:
             s = status.get(c)
             lines.append(f"- [{'x' if s and s['status'] == 'met' else ' '}] {c}" + (f" ({s['evidence']})" if s else ""))
         stat = self.diffstat()
+        spec_hash = self.spec_hash()
         lines += ["", f"## Factory evidence (commit `{head[:12]}`)", f"- Run: `{self.id}`",
                   f"- Spec: none, quick lane; the intake is the spec (`{self.build_key()[7:15]}`)"
-                  if self.lane == "quick" else f"- Spec: `{self.spec_hash()[:8]}`",
+                  if self.lane == "quick" else
+                  f"- Spec: `{spec_hash[:8]}`, inherited from run `{self.follow_up}`"
+                  if self.inherits_spec(spec_hash) else f"- Spec: `{spec_hash[:8]}`",
                   f"- Size: {stat['files']} files, +{stat['added']} / -{stat['removed']} in {stat['commits']} commits"]
         for a in self.data("approvals.json", []):
             lines.append(f"- Human approval: {a['stage']} at {a['ts']}")
