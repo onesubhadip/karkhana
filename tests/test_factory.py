@@ -1669,6 +1669,35 @@ class Routing(Base):
                 self.assertEqual("security" in required, bool(t["security_reasons"]), t)
                 self.assertEqual("jvm" in required, bool(t["jvm_reasons"]), t)
 
+    def test_security_required_by_python_and_kotlin_signals(self):
+        run, wt = self.new("python popen")
+        self.commit(wt, "src/b.py", 'os.popen("ls")\n')
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"], t)
+        self.assertTrue(t["security_reasons"][0].startswith("added lines match security signals: "), t)
+        kotlin = [
+            ("kotlin file read", "src/B.kt", "val text = File(p).readText()\n"),
+            ("spring handler", "src/Api.kt",
+             '@PostMapping("/upload")\nfun upload(@RequestBody body: Upload) = repo.save(body)\n'),
+        ]
+        for name, path, body in kotlin:
+            with self.subTest(name):
+                run, wt = self.new(name)
+                self.commit(wt, path, body)
+                t = self.triage(run)
+                self.assertEqual(["code", "security"], t["required"], t)
+                self.assertEqual([], t["jvm_reasons"], t)
+        run, wt = self.new("flask handler")
+        self.commit(wt, "src/app.py",
+                    '@app.route("/upload", methods=["POST"])\ndef upload():\n    return request.get_json()\n')
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"], t)
+        self.configure(routing={"security_review": {"content_signals": [r"\bnever_matches\b"]}})
+        run, wt = self.new("override")
+        self.commit(wt, "src/b.py", 'os.popen("ls")\n')
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
+
     def test_pr_body_and_board_explain_skipped_security(self):
         run, wt = self.to_build()
         self.commit(wt, "src/B.java", "class B {}\n")
