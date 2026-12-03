@@ -31,6 +31,8 @@ REPORT = "## Changes\nbuilt\n## Tests run\n./gradlew test: ok\n"
 OK = {"verdict": "approve", "summary": "fine", "findings": []}
 BAD = {"verdict": "changes_requested", "summary": "no",
        "findings": [{"severity": "major", "title": "bug", "detail": "null input -> NPE"}]}
+QUICK_CRITERIA = ["greet() returns hello", "greet is covered by a test"]
+QUICK_INTAKE = "Add a greeting helper to src.\n\n## Acceptance criteria\n" + "".join(f"- {c}\n" for c in QUICK_CRITERIA)
 
 
 def verdict_for(reviewer, v, n_criteria=1):
@@ -1411,7 +1413,7 @@ class Routing(Base):
         first, _ = self.new()
         r = store.create_run("t", "please add a thing", fetch=False, follow_up=first)
         self.assertEqual((first, "full"), (r.follow_up, r.lane))
-        self.assertEqual("quick", store.create_run("q", "please add a thing", fetch=False, lane="quick").lane)
+        self.assertEqual("quick", store.create_run("q", QUICK_INTAKE, fetch=False, lane="quick").lane)
 
     def quick(self, run):
         return self.store().run(run).quick_lane()
@@ -1741,6 +1743,307 @@ class Routing(Base):
         self.assertEqual("full", s["lane"])
         self.assertEqual({"eligible": False, "reasons": ["risk path changed: hooks/x.sh"],
                           "changed_lines": 1, "max_changed_lines": 60}, s["quick_lane"])
+
+
+class QuickLane(Base):
+    PLAN_STAGES = {"discovery", "awaiting_input", "spec", "plan_review", "awaiting_plan_approval", "plan_stuck"}
+
+    def store(self):
+        return fl.Store(str(self.repo))
+
+    def new_quick(self, title="quick thing", intake=QUICK_INTAKE):
+        d = json.loads(self.f("new", "--title", title, "--quick", stdin=intake).stdout)
+        return d["run"], Path(d["worktree"])
+
+    def run_dir(self, run):
+        return self.repo / ".git" / "factory" / "runs" / run
+
+    def meta(self, run):
+        return json.loads((self.run_dir(run) / "run.json").read_text())
+
+    def events(self, run, kind):
+        return [e for e in self.store().run(run).events() if e["kind"] == kind]
+
+    def lines(self, n):
+        return "".join(f"line {i}\n" for i in range(n))
+
+    def test_quick_intake_criteria_parsing(self):
+        text = ("Make it better.\n\n"
+                "### ACCEPTANCE CRITERIA:\n"
+                "- dash item\n"
+                "* star item\n"
+                "+ plus item\n"
+                "1. numbered dot\n"
+                "2) numbered paren\n"
+                "- wrapped item\n"
+                "  that continues here\n"
+                "    and here\n"
+                "-   \n"
+                "## Notes\n"
+                "- not a criterion\n")
+        self.assertEqual(["dash item", "star item", "plus item", "numbered dot", "numbered paren",
+                          "wrapped item that continues here and here"], fl.intake_criteria(text))
+        self.assertEqual([], fl.intake_criteria("just words\n- a bullet\n"))
+        self.assertEqual(["x"], fl.intake_criteria("# Acceptance Criteria\n- x\n# Acceptance criteria\n- y\n"))
+        self.assertEqual(QUICK_CRITERIA, fl.check_quick_intake(QUICK_INTAKE))
+
+    def test_new_quick_rejects_vague_requests(self):
+        many = "Do many things.\n\n## Acceptance criteria\n" + "".join(f"- thing {i}\n" for i in range(16))
+        cases = [
+            ("empty", "", ["request is empty"]),
+            ("one line", "please add a thing", ["Acceptance criteria"]),
+            ("description only", "Add a greeting helper.\nIt says hello.\n", ["Acceptance criteria"]),
+            ("heading without bullets", "Add it.\n\n## Acceptance criteria\nit works\n", ["Acceptance criteria"]),
+            ("criteria only", "## Acceptance criteria\n- it works\n", ["description"]),
+            ("headings only", "# Title\n## Acceptance criteria\n", ["description", "Acceptance criteria"]),
+            ("16 bullets", many, ["16", "split"]),
+        ]
+        for name, intake, words in cases:
+            with self.subTest(name):
+                p = self.f("new", "--title", name, "--quick", stdin=intake, ok=False)
+                self.assertNotEqual(0, p.returncode)
+                for w in words:
+                    self.assertIn(w, p.stderr)
+                runs = self.repo / ".git" / "factory" / "runs"
+                self.assertEqual([], list(runs.iterdir()) if runs.exists() else [])
+                wts = self.repo / ".claude" / "worktrees"
+                self.assertEqual([], list(wts.glob("factory-*")) if wts.exists() else [])
+                self.assertEqual("", sh(["git", "branch", "--list", "factory/*"], self.repo).stdout.strip())
+        with self.assertRaises(fl.FactoryError):
+            self.store().create_run("t", "please add a thing", fetch=False, lane="quick")
+        self.assertEqual("full", self.store().create_run("t", "please add a thing", fetch=False).lane)
+
+    def test_new_quick_hidden_from_help(self):
+        self.assertNotIn("--quick", self.f("new", "--help").stdout)
+        run, _ = self.new_quick()
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual("full", self.meta(self.new()[0])["lane"])
+
+    def build_json(self, run):
+        return json.loads((self.run_dir(run) / "artifacts" / "build.json").read_text())
+
+    def code_review(self, run, sha, verdict=OK):
+        return self.f("review", run, "code", sha, stdin=json.dumps(verdict_for("code", verdict, len(QUICK_CRITERIA))))
+
+    def test_quick_build_json_binds_to_intake(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        first = self.build_json(run)
+        self.assertTrue(first["key"].startswith("intake-"), first)
+        self.assertIsNone(first["spec_hash"])
+        self.commit(wt, "src/greet.txt", "hello there\n")
+        self.report(run, wt)
+        second = self.build_json(run)
+        self.assertEqual(first["key"], second["key"])
+        self.assertNotEqual(first["sha"], second["sha"])
+        self.assertEqual(first["key"], self.store().run(run).build_key())
+
+    def test_full_run_build_json_keeps_spec_hash(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        b = self.build_json(run)
+        spec_hash = self.store().run(run).spec_hash()
+        self.assertEqual((spec_hash, spec_hash), (b["key"], b["spec_hash"]))
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        del b["key"]
+        fl.write_json(self.run_dir(run) / "artifacts" / "build.json", b)
+        self.assertEqual("verify", self.nxt(run)["stage"], "a build.json from before the key still counts")
+
+    def test_quick_run_starts_at_build(self):
+        run, _ = self.new_quick()
+        n = self.nxt(run)
+        self.assertEqual(("build", "factory:builder", "implement the request in the intake (quick lane, no spec)"),
+                         (n["stage"], n["agent"], n["reason"]))
+
+    def test_quick_run_with_tracker_starts_at_ticket(self):
+        self.configure(tracker={"provider": "command", "command": {"create": ["echo", "PRICE-9 https://t.example/9"]}})
+        run, _ = self.new_quick()
+        n = self.nxt(run)
+        self.assertEqual(("ticket", f"factory ticket {run}"), (n["stage"], n["command"]))
+        self.assertEqual("PRICE-9", json.loads(self.f("ticket", run).stdout)["key"])
+        body = (self.run_dir(run) / "artifacts" / "ticket-body.md").read_text()
+        for c in QUICK_CRITERIA:
+            self.assertIn(f"- {c}", body)
+        self.assertEqual("build", self.nxt(run)["stage"])
+
+    def test_quick_happy_path(self):
+        run, wt = self.new_quick()
+        stages = []
+
+        def step():
+            n = self.nxt(run)
+            stages.append(n["stage"])
+            return n
+
+        self.assertEqual("build", step()["stage"])
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.assertEqual("build", step()["stage"], "commits without a report are not a finished build")
+        self.report(run, wt)
+        self.assertEqual("verify", step()["stage"])
+        self.f("verify", run)
+        n = step()
+        self.assertEqual(("review", ["factory:code-reviewer"]), (n["stage"], n["agents"]))
+        self.assertEqual(QUICK_CRITERIA, n["acceptance_criteria"])
+        self.assertEqual([], n["triage"]["outside_plan"])
+        self.code_review(run, n["sha"])
+        self.assertEqual("pr", step()["stage"])
+        self.f("pr", run)
+        gate = step()
+        self.assertEqual("awaiting_merge", gate["stage"])
+        self.assertEqual([], [s for s in stages if s in self.PLAN_STAGES], stages)
+        body = self.f("show", run, "pr-body").stdout
+        for c in QUICK_CRITERIA:
+            self.assertIn(f"- [x] {c}", body)
+        self.assertIn("quick lane", body)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual([], self.events(run, "rerouted"))
+
+    def head(self, wt):
+        return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+
+    def commits(self, run, wt):
+        return sh(["git", "rev-list", f"{self.meta(run)['base_sha']}..HEAD"], wt).stdout.split()
+
+    def assert_rerouted(self, run, wt, reason, commit):
+        self.assertEqual("full", self.meta(run)["lane"])
+        last = self.events(run, "rerouted")[-1]
+        self.assertTrue(last["detail"].startswith("quick -> full:"), last)
+        self.assertIn(reason, last["detail"])
+        self.assertIn(commit, self.commits(run, wt))
+
+    def test_quick_reroutes_on_each_reason(self):
+        cases = [
+            ("too many lines", "src/big.txt", self.lines(61), "61 changed lines, over the limit of 60"),
+            ("risk path", "lib/hooks.py", "x = 1\n", "risk path changed: lib/hooks.py"),
+            ("dependency", "package.json", '{"name": "x"}\n', "new dependency: lines added to package.json"),
+            ("security signal", "src/b.py", 'subprocess.run(["ls"])\n', "added lines match security signals"),
+            ("jvm signal", "src/B.java", "volatile int x;\n", "added lines match performance signals"),
+        ]
+        for name, path, body, reason in cases:
+            with self.subTest(name):
+                run, wt = self.new_quick(name)
+                self.commit(wt, path, body)
+                head = self.head(wt)
+                n = self.nxt(run)
+                self.assert_rerouted(run, wt, reason, head)
+                self.assertEqual("discovery", n["stage"])
+                self.assertEqual(1, len(self.events(run, "rerouted")))
+                self.nxt(run)
+                self.assertEqual(1, len(self.events(run, "rerouted")), "a full run is never rerouted again")
+
+    def test_reroute_then_full_lane_rebuilds_on_commits(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.commit(wt, "src/big.txt", self.lines(61))
+        head = self.head(wt)
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual(("awaiting_plan_approval", PLAN["acceptance_criteria"]),
+                         (gate["stage"], gate["acceptance_criteria"]))
+        self.human(gate["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        self.assertEqual(head, self.head(wt))
+        self.assertEqual(2, len(self.commits(run, wt)))
+
+    def test_fix_commit_over_limit_reroutes(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"])
+        self.code_review(run, n["sha"], BAD)
+        n = self.nxt(run)
+        self.assertEqual(("build", "address review findings"), (n["stage"], n["reason"]))
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.commit(wt, "src/greet.txt", "hello\n" + self.lines(60))
+        head = self.head(wt)
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        self.assert_rerouted(run, wt, "61 changed lines", head)
+
+    def test_direct_verify_review_pr_on_ineligible_quick_head_refused(self):
+        approve = {**OK, "criteria": [{"status": "met", "evidence": "GreetTest#hello"}] * len(QUICK_CRITERIA)}
+        for cmd in ("verify", "review", "pr"):
+            with self.subTest(cmd):
+                run, wt = self.new_quick(f"direct {cmd}")
+                self.commit(wt, "src/big.txt", self.lines(61))
+                head = self.head(wt)
+                if cmd == "review":
+                    p = self.f("review", run, "code", head, stdin=json.dumps(approve), ok=False)
+                else:
+                    p = self.f(cmd, run, ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("moved to the full lane", p.stderr)
+                art = self.run_dir(run) / "artifacts"
+                self.assertFalse((art / "verify" / f"{head[:12]}.json").exists())
+                self.assertFalse((art / "reviews" / f"{head[:12]}-code.json").exists())
+                self.assertFalse((art / "pr.json").exists())
+                self.assertEqual("full", self.meta(run)["lane"])
+                self.assertEqual(1, len(self.events(run, "rerouted")))
+        # The same review is accepted on a quick head within the limits.
+        run, wt = self.new_quick("direct review ok")
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.f("review", run, "code", self.head(wt), stdin=json.dumps(approve))
+
+    def test_eligible_quick_run_is_not_rerouted(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        self.assertEqual("build", self.nxt(run)["stage"])
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("verify", run)
+        self.assertEqual("review", self.nxt(run)["stage"])
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual([], self.events(run, "rerouted"))
+
+    def test_finished_quick_run_is_not_rerouted(self):
+        for how, stage in (("cancelled", "cancelled"), ("merged", "done")):
+            with self.subTest(how):
+                run, wt = self.new_quick(how)
+                self.commit(wt, "src/big.txt", self.lines(61))
+                if how == "cancelled":
+                    self.f("cancel", run, "--reason", "not needed")
+                else:
+                    fl.write_json(self.run_dir(run) / "artifacts" / "pr.json",
+                                  {"url": "https://example.test/pr/1", "sha": self.head(wt),
+                                   "merged": "2026-12-01T10:00:00Z"})
+                self.assertEqual(stage, self.nxt(run)["stage"])
+                self.assertEqual("quick", self.meta(run)["lane"])
+                self.assertEqual([], self.events(run, "rerouted"))
+
+    def test_agents_cannot_set_lane(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        head = self.head(wt)
+        for args in (("submit", run, "build-report", "--lane", "full"),
+                     ("review", run, "code", head, "--lane", "full")):
+            p = self.f(*args, stdin=REPORT, ok=False)
+            self.assertEqual(2, p.returncode, args)
+            self.assertIn("unrecognized arguments: --lane", p.stderr)
+            self.assertEqual("quick", self.meta(run)["lane"])
+        submits = [
+            ("discovery", "--file", self.file(wt, "d.md", "found"), "--meta", self.file(wt, "q.json", [])),
+            ("answers", "--file", self.file(wt, "a.md", "rates desk")),
+            ("spec", "--file", self.file(wt, "spec.md", SPEC), "--meta", self.file(wt, "plan.json", PLAN)),
+            ("build-report", "--file", self.file(wt, "b.md", REPORT)),
+            ("pr-summary", "--file", self.file(wt, "s.md", "## Greeting\nsays hello\n")),
+        ]
+        for kind, *rest in submits:
+            self.f("submit", run, kind, *rest)
+            self.assertEqual("quick", self.meta(run)["lane"], kind)
+        self.code_review(run, head)
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual([], self.events(run, "rerouted"))
 
 
 if __name__ == "__main__":

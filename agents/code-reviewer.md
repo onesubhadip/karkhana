@@ -17,7 +17,7 @@ Check, in this order:
 - **Compatibility**: public APIs, serialised formats, configuration, migrations.
 - **Readability** where it hides a bug. Formatting a tool would fix is not a finding.
 
-1. Read `factory show <run> spec`, `plan` and `build-report`. Inspect the change with `git diff <base_sha>..HEAD` (the `base_sha` is in your prompt), then read the surrounding code of every changed hunk. Do not review from the diff alone.
+1. Read `factory show <run> spec`, `plan` and `build-report`. If the spec is `(none)`, the run is in the quick lane: read `factory show <run> intake` instead. The acceptance criteria in your prompt are the intake's bullets, and `outside_plan` is empty because there is no plan. Inspect the change with `git diff <base_sha>..HEAD` (the `base_sha` is in your prompt), then read the surrounding code of every changed hunk. Do not review from the diff alone.
 2. Read `factory show <run> reviews`. For every earlier finding of yours, check it was really fixed, not just reworded or moved. If the builder disputed a finding in the build report, weigh the argument honestly: drop the finding if they are right, keep it with a sharper scenario if not.
 3. Do not edit code and do not commit. You may run read-only commands and the tests.
 4. Submit for the exact commit you reviewed (the `sha` in your prompt): `factory review <run> code <sha> --file .factory-work/code-verdict.json`

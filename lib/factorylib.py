@@ -33,7 +33,7 @@ SPEC_SECTIONS = {
 LANES = ("full", "quick")
 # Events that mean the run moved forward. Agent attempts are counted since the last one.
 PROGRESS = {"created", "submitted", "plan_review", "review", "verify", "approved", "feedback",
-            "pr", "ticket", "merged"}
+            "pr", "ticket", "merged", "rerouted"}
 
 DEFAULT_CONFIG = {
     "base_branch": "main",
@@ -501,6 +501,8 @@ class Store:
             raise FactoryError("the request is empty; describe what should be built")
         if lane not in LANES:
             raise FactoryError("lane must be full or quick")
+        if lane == "quick":
+            check_quick_intake(intake)
         if follow_up is not None:
             self.run(follow_up)     # raises "unknown run: ..."
         start = base
@@ -566,6 +568,61 @@ def headings(markdown: str) -> set[str]:
             for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", markdown, re.M)}
 
 
+_HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])(?:\s+(.*))?$")
+
+
+def _acceptance_section(text: str) -> tuple[int, int] | None:
+    """Line range (start, end) of the body under the first `Acceptance criteria` heading, or None."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = _HEADING.match(line)
+        if m and m.group(1).rstrip(":").strip().lower() == "acceptance criteria":
+            end = next((j for j in range(i + 1, len(lines)) if _HEADING.match(lines[j])), len(lines))
+            return i + 1, end
+    return None
+
+
+def intake_criteria(text: str) -> list[str]:
+    """The bullets under the intake's first `Acceptance criteria` heading (any level, any case,
+    optional trailing colon), up to the next heading. An indented non-bullet line continues the
+    bullet before it. The quick lane uses these as its acceptance criteria."""
+    span = _acceptance_section(text)
+    if span is None:
+        return []
+    items, current = [], None
+    for line in text.splitlines()[span[0]:span[1]]:
+        m = _BULLET.match(line)
+        if m:
+            current = [(m.group(1) or "").strip()]
+            items.append(current)
+        elif line.strip() and line[:1].isspace() and current is not None:
+            current.append(line.strip())
+        elif line.strip():
+            current = None
+    return [s for s in (" ".join(p for p in item if p).strip() for item in items) if s]
+
+
+def check_quick_intake(text: str) -> list[str]:
+    """The concreteness floor of the quick lane: a description, and 1 to 15 acceptance bullets.
+    Returns the criteria, or raises naming everything that is missing."""
+    span = _acceptance_section(text) or (0, 0)
+    lines = text.splitlines()
+    described = any(line.strip() and not _HEADING.match(line)
+                    for i, line in enumerate(lines) if not span[0] <= i < span[1])
+    criteria = intake_criteria(text)
+    missing = []
+    if not described:
+        missing.append("a description of the change (text outside the headings and the acceptance criteria)")
+    if not criteria:
+        missing.append("an '## Acceptance criteria' heading with at least one bullet")
+    if len(criteria) > 15:
+        missing.append(f"at most 15 acceptance criteria, not {len(criteria)}: split the work with /factory:epic")
+    if missing:
+        raise FactoryError("the quick lane needs a concrete request; it is missing " + "; ".join(missing))
+    return criteria
+
+
 class Run:
     def __init__(self, store: Store, run_id: str):
         self.store, self.id = store, run_id
@@ -601,6 +658,26 @@ class Run:
             self.update(lane=lane)
             self.event("rerouted", f"{old} -> {lane}: " + "; ".join(reasons))
         return True
+
+    def reroute(self) -> list[str]:
+        """Move a quick run whose current diff breaks a quick-lane limit, or needs a reviewer other
+        than code, to the full lane. Returns the reasons, or [] when nothing moved. Decided from git
+        and config alone, on the current head, so it runs again on every new commit."""
+        pr = self.data("pr.json") or {}
+        if self.meta.get("cancelled") or pr.get("merged"):
+            return []
+        if self.lane != "quick" or not self.wt.exists() or self.head() == self.meta["base_sha"]:
+            return []
+        triage = self.triage()
+        reasons = self.quick_lane()["reasons"] + triage["security_reasons"] + triage["jvm_reasons"]
+        if reasons:
+            self.set_lane("full", reasons)
+        return reasons
+
+    def _refuse_if_rerouted(self):
+        reasons = self.reroute()
+        if reasons:
+            raise FactoryError(f"run moved to the full lane: {'; '.join(reasons)}; run `factory next {self.id}`")
 
     def locked(self):
         return self.store.lock(f"run-{self.id}")
@@ -660,7 +737,16 @@ class Run:
         return sha(spec + "\0" + json.dumps(self.data("plan.json", {}), sort_keys=True))
 
     def acceptance(self) -> list[str]:
+        if self.lane == "quick":
+            return intake_criteria(self.text("intake.md") or "")
         return self.data("plan.json", {}).get("acceptance_criteria", [])
+
+    def build_key(self):
+        """What a build report is bound to: the spec hash, or in the quick lane the intake (written
+        once by create_run). The prefix keeps an intake key from ever equalling a spec hash."""
+        if self.lane == "quick":
+            return "intake-" + sha(self.text("intake.md") or "")
+        return self.spec_hash()
 
     def questions(self) -> list[dict]:
         return normalise_questions(self.data("questions.json", []))
@@ -713,8 +799,8 @@ class Run:
             if not any(re.search(r"^tests?\b|testing|verification", h) for h in headings(body)):
                 raise FactoryError("the build report needs a '## Tests run' section listing what you ran")
             write_text(self.art / "build-report.md", body)
-            write_json(self.art / "build.json", {"spec_hash": self.spec_hash(), "sha": self.head(), "ts": now(),
-                                                 "at": time.time()})
+            write_json(self.art / "build.json", {"spec_hash": self.spec_hash(), "key": self.build_key(),
+                                                 "sha": self.head(), "ts": now(), "at": time.time()})
         elif kind == "pr-summary":
             write_text(self.art / "pr-summary.md", body)
         else:
@@ -775,6 +861,7 @@ class Run:
     def review(self, reviewer: str, commit: str, raw: str):
         if reviewer not in REVIEWERS:
             raise FactoryError(f"reviewer must be one of {REVIEWERS}")
+        self._refuse_if_rerouted()
         head = self.head()
         if len(commit) < 8 or not head.startswith(commit):
             raise FactoryError(f"review is for {commit[:8]} but HEAD is {head[:8]}; review again")
@@ -815,7 +902,8 @@ class Run:
         if hits:
             reasons.append("added lines match performance signals: " + ", ".join(hits[:4]))
         planned = self.data("plan.json", {}).get("touched_paths", [])
-        drift = [f for f in files if not any(path_matches(f, p) for p in planned)]
+        # The quick lane has no plan to drift from.
+        drift = [] if self.lane == "quick" else [f for f in files if not any(path_matches(f, p) for p in planned)]
         # Security: decided from the diff alone. Renames count as delete plus add, so a file moved
         # out of a security path still matches its old path; only added lines are scanned.
         sec_cfg, span = self.store.config()["routing"]["security_review"], f"{self.meta['base_sha']}..HEAD"
@@ -867,6 +955,7 @@ class Run:
         return read_json(self.art / "verify" / f"{head[:12]}.json")
 
     def verify(self) -> dict:
+        self._refuse_if_rerouted()
         cfg = self.store.config()
         cmds, limit = cfg["verify"], cfg["verify_timeout_seconds"]
         if not cmds:
@@ -993,36 +1082,40 @@ class Run:
         if not self.wt.exists():
             return step("blocked", "human", needs_human=True, why=f"worktree is missing: {self.wt}")
 
-        # 1. discovery and the second round of user input
-        if self.text("discovery.md") is None:
-            return agent("discovery", "factory:analyst")
-        questions = self.questions()
-        if questions and self.text("answers.md") is None:
-            return step("awaiting_input", "ask_user", needs_human=True, questions=questions,
-                        why=f"{len(questions)} question(s) from discovery")
+        # 1. discovery and the second round of user input, and 2. spec and plan review. The quick
+        # lane skips both: its intake is the spec, and a diff over its limits reroutes it to full.
+        quick = self.lane == "quick"
+        if not quick:
+            if self.text("discovery.md") is None:
+                return agent("discovery", "factory:analyst")
+            questions = self.questions()
+            if questions and self.text("answers.md") is None:
+                return step("awaiting_input", "ask_user", needs_human=True, questions=questions,
+                            why=f"{len(questions)} question(s) from discovery")
 
-        # 2. spec and independent plan review
-        spec_hash = self.spec_hash()
-        if spec_hash is None:
-            return agent("spec", "factory:planner")
-        reviews = self.data("plan-reviews.json", [])
-        mine = [v for v in reviews if v["spec_hash"] == spec_hash]
-        human_notes = self.open_feedback("plan", spec_hash)
-        approved_by_human = bool(self.approvals(("awaiting_plan_approval", "plan_stuck"), spec_hash))
-        if human_notes:
-            return agent("spec", "factory:planner", revise=True, human_feedback=human_notes)
-        if not mine:
-            return agent("plan_review", "factory:plan-reviewer", spec_hash=spec_hash[:8])
-        if mine[-1]["verdict"] != "approve" and not approved_by_human:
-            rounds = len({v["spec_hash"] for v in reviews if v["verdict"] != "approve"})
-            granted = len(self.approvals("plan_stuck"))
-            if rounds >= cfg["max_plan_rounds"] * (1 + granted):
-                return gate("plan_stuck", spec_hash, f"plan rejected {rounds} times; read the findings, "
-                            "then approve to override the reviewer, or give feedback", findings=mine[-1]["findings"])
-            return agent("spec", "factory:planner", revise=True, findings=mine[-1]["findings"])
-        if cfg["require_plan_approval"] and not approved_by_human:
-            return gate("awaiting_plan_approval", spec_hash, "plan passed agent review; waiting for you",
-                        acceptance_criteria=self.acceptance())
+            # 2. spec and independent plan review
+            spec_hash = self.spec_hash()
+            if spec_hash is None:
+                return agent("spec", "factory:planner")
+            reviews = self.data("plan-reviews.json", [])
+            mine = [v for v in reviews if v["spec_hash"] == spec_hash]
+            human_notes = self.open_feedback("plan", spec_hash)
+            approved_by_human = bool(self.approvals(("awaiting_plan_approval", "plan_stuck"), spec_hash))
+            if human_notes:
+                return agent("spec", "factory:planner", revise=True, human_feedback=human_notes)
+            if not mine:
+                return agent("plan_review", "factory:plan-reviewer", spec_hash=spec_hash[:8])
+            if mine[-1]["verdict"] != "approve" and not approved_by_human:
+                rounds = len({v["spec_hash"] for v in reviews if v["verdict"] != "approve"})
+                granted = len(self.approvals("plan_stuck"))
+                if rounds >= cfg["max_plan_rounds"] * (1 + granted):
+                    return gate("plan_stuck", spec_hash, f"plan rejected {rounds} times; read the findings, "
+                                "then approve to override the reviewer, or give feedback",
+                                findings=mine[-1]["findings"])
+                return agent("spec", "factory:planner", revise=True, findings=mine[-1]["findings"])
+            if cfg["require_plan_approval"] and not approved_by_human:
+                return gate("awaiting_plan_approval", spec_hash, "plan passed agent review; waiting for you",
+                            acceptance_criteria=self.acceptance())
 
         # 3. ticket, once the plan is settled
         if cfg["tracker"]["provider"] != "none" and self.data("ticket.json") is None:
@@ -1032,9 +1125,11 @@ class Run:
         dirty = self.dirty()
         head = self.head()
         build = self.data("build.json") or {}
-        if build.get("spec_hash") != spec_hash or dirty:
+        if build.get("key", build.get("spec_hash")) != self.build_key() or dirty:
             return agent("build", "factory:builder",
-                         reason="finish, commit and report" if dirty else "implement the approved plan")
+                         reason="finish, commit and report" if dirty else
+                         "implement the request in the intake (quick lane, no spec)" if quick else
+                         "implement the approved plan")
         notes = self.open_feedback("code", head)
         if notes:
             return agent("build", "factory:builder", reason="address human feedback", human_feedback=notes)
@@ -1143,7 +1238,6 @@ class Run:
 
     def pr_body(self) -> str:
         head = self.head()
-        plan = self.data("plan.json", {})
         triage = self.triage()
         ticket = self.data("ticket.json") or {}
         lines = [self.text("pr-summary.md") or f"## {self.meta['title']}", ""]
@@ -1152,12 +1246,13 @@ class Run:
         lines.append("## Acceptance criteria")
         code = self.reviews_at(head).get("code", {})
         status = {c["criterion"]: c for c in code.get("criteria", [])}
-        for c in plan.get("acceptance_criteria", []):
+        for c in self.acceptance():
             s = status.get(c)
             lines.append(f"- [{'x' if s and s['status'] == 'met' else ' '}] {c}" + (f" ({s['evidence']})" if s else ""))
         stat = self.diffstat()
         lines += ["", f"## Factory evidence (commit `{head[:12]}`)", f"- Run: `{self.id}`",
-                  f"- Spec: `{self.spec_hash()[:8]}`",
+                  f"- Spec: none, quick lane; the intake is the spec (`{self.build_key()[7:15]}`)"
+                  if self.lane == "quick" else f"- Spec: `{self.spec_hash()[:8]}`",
                   f"- Size: {stat['files']} files, +{stat['added']} / -{stat['removed']} in {stat['commits']} commits"]
         for a in self.data("approvals.json", []):
             lines.append(f"- Human approval: {a['stage']} at {a['ts']}")
@@ -1181,6 +1276,7 @@ class Run:
         return "\n".join(lines) + "\n"
 
     def open_pr(self) -> dict:
+        self._refuse_if_rerouted()
         n = self.next()
         if n["stage"] != "pr":
             raise FactoryError(f"gates not satisfied; run is at stage {n['stage']}")
