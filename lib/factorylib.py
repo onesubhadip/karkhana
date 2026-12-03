@@ -367,13 +367,16 @@ class Store:
                    fetch=True, ticket: str | None = None) -> "Run":
         cfg = self.config()
         base = base or cfg["base_branch"]
+        # Before anything is fetched or created, so a refused base leaves nothing behind.
+        remotes = git(["remote"], self.main, check=False).split()
+        base = plain_base(base, remotes)
         if ticket and not TICKET_KEY.fullmatch(ticket):
             raise FactoryError(f"{ticket!r} does not look like a ticket key such as PRICE-123")
         if not intake.strip():
             raise FactoryError("the request is empty; describe what should be built")
         start = base
         # Network outside the lock, so a slow fetch never blocks other factories starting.
-        if fetch and git(["remote"], self.main, check=False):
+        if fetch and remotes:
             git(["fetch", "--quiet", "origin", base], self.main, check=False)
             if git(["rev-parse", "--verify", "--quiet", f"origin/{base}"], self.main, check=False):
                 start = f"origin/{base}"

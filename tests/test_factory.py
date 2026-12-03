@@ -1090,6 +1090,70 @@ class BaseName(Base):
             self.assertIn(says, str(e.exception))
             self.assertIn(repr(base), str(e.exception))
 
+    def with_origin(self):
+        """A bare origin holding main, with local main one commit ahead of it."""
+        self.origin = Path(self.tmp.name).resolve() / "origin.git"
+        sh(["git", "init", "-q", "--bare", str(self.origin)], self.repo)
+        sh(["git", "remote", "add", "origin", str(self.origin)], self.repo)
+        sh(["git", "push", "-q", "origin", "main"], self.repo)
+        (self.repo / "src" / "Local.java").write_text("class Local {}\n")
+        sh(["git", "add", "src/Local.java"], self.repo)
+        sh(["git", "commit", "-qm", "local only"], self.repo)
+
+    def rev(self, ref):
+        return sh(["git", "rev-parse", ref], self.repo).stdout.strip()
+
+    def meta(self, run):
+        return fl.Store(str(self.repo)).run(run).meta
+
+    def new_on(self, *args):
+        return json.loads(self.f("new", "--title", "t", *args, stdin="please add a thing").stdout)["run"]
+
+    def test_origin_prefixed_base_is_normalised(self):
+        self.with_origin()
+        self.assertNotEqual(self.rev("main"), self.rev("origin/main"))
+        run = self.new_on("--base", "origin/main")
+        meta = self.meta(run)
+        self.assertEqual(("main", self.rev("origin/main")), (meta["base"], meta["base_sha"]))
+        created = [e for e in fl.Store(str(self.repo)).run(run).events() if e["kind"] == "created"][-1]
+        self.assertTrue(created["detail"].startswith(f"branch factory/{run} from main@"), created["detail"])
+
+    def test_origin_prefixed_config_base_is_normalised(self):
+        self.with_origin()
+        self.configure(base_branch="origin/main")
+        meta = self.meta(self.new_on())
+        self.assertEqual(("main", self.rev("origin/main")), (meta["base"], meta["base_sha"]))
+        self.assertNotEqual(self.rev("main"), meta["base_sha"])
+
+    def test_slashed_branch_is_kept(self):
+        # Without any remote, a local slashed branch is used as it is.
+        sh(["git", "branch", "feature/y"], self.repo)
+        meta = self.meta(self.new_on("--base", "feature/y"))
+        self.assertEqual(("feature/y", self.rev("feature/y")), (meta["base"], meta["base_sha"]))
+        # With origin, feature/x is a branch name, not a remote-qualified one.
+        self.with_origin()
+        sh(["git", "checkout", "-q", "-b", "feature/x"], self.repo)
+        (self.repo / "src" / "X.java").write_text("class X {}\n")
+        sh(["git", "add", "src/X.java"], self.repo)
+        sh(["git", "commit", "-qm", "x"], self.repo)
+        sh(["git", "push", "-q", "origin", "feature/x"], self.repo)
+        sh(["git", "checkout", "-q", "main"], self.repo)
+        meta = self.meta(self.new_on("--base", "feature/x"))
+        self.assertEqual(("feature/x", self.rev("origin/feature/x")), (meta["base"], meta["base_sha"]))
+
+    def test_bad_remote_base_is_rejected_before_anything_is_created(self):
+        self.with_origin()
+        sh(["git", "remote", "add", "upstream", str(self.origin)], self.repo)
+        for base in ("upstream/main", "origin/HEAD", "origin/"):
+            p = self.f("new", "--title", "t", "--base", base, stdin="please add a thing", ok=False)
+            self.assertNotEqual(0, p.returncode, base)
+            self.assertIn(f"base {base!r}", p.stderr)
+        runs = self.repo / ".git" / "factory" / "runs"
+        self.assertEqual([], list(runs.iterdir()) if runs.exists() else [])
+        wts = self.repo / ".claude" / "worktrees"
+        self.assertEqual([], list(wts.glob("factory-*")) if wts.exists() else [])
+        self.assertEqual("", sh(["git", "branch", "--list", "factory/*"], self.repo).stdout.strip())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
