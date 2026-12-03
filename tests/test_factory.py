@@ -1072,5 +1072,24 @@ class Dashboard(Base):
                     opener.open(req)
 
 
+class BaseName(Base):
+    def test_plain_base_rules(self):
+        for base, remotes, want in [("origin/main", ["origin"], "main"),
+                                    ("origin/feature/x", ["origin"], "feature/x"),
+                                    ("feature/x", ["origin"], "feature/x"),
+                                    ("origin/main", [], "origin/main"),
+                                    ("main", ["origin"], "main")]:
+            self.assertEqual(want, fl.plain_base(base, remotes), (base, remotes))
+        for base, remotes, says in [("origin/x/main", ["origin", "origin/x"], "remote 'origin/x'"),
+                                    ("origin/", ["origin", "upstream"], "does not name a branch"),
+                                    ("origin/HEAD", ["origin", "upstream"], "does not name a branch"),
+                                    ("upstream/", ["origin", "upstream"], "does not name a branch"),
+                                    ("upstream/main", ["origin", "upstream"], "remote 'upstream'")]:
+            with self.assertRaises(fl.FactoryError, msg=base) as e:
+                fl.plain_base(base, remotes)
+            self.assertIn(says, str(e.exception))
+            self.assertIn(repr(base), str(e.exception))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
