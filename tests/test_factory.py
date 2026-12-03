@@ -2021,6 +2021,30 @@ class QuickLane(Base):
                 self.assertEqual("quick", self.meta(run)["lane"])
                 self.assertEqual([], self.events(run, "rerouted"))
 
+    def test_agents_cannot_set_lane(self):
+        run, wt = self.new_quick()
+        self.commit(wt, "src/greet.txt", "hello\n")
+        head = self.head(wt)
+        for args in (("submit", run, "build-report", "--lane", "full"),
+                     ("review", run, "code", head, "--lane", "full")):
+            p = self.f(*args, stdin=REPORT, ok=False)
+            self.assertEqual(2, p.returncode, args)
+            self.assertIn("unrecognized arguments: --lane", p.stderr)
+            self.assertEqual("quick", self.meta(run)["lane"])
+        submits = [
+            ("discovery", "--file", self.file(wt, "d.md", "found"), "--meta", self.file(wt, "q.json", [])),
+            ("answers", "--file", self.file(wt, "a.md", "rates desk")),
+            ("spec", "--file", self.file(wt, "spec.md", SPEC), "--meta", self.file(wt, "plan.json", PLAN)),
+            ("build-report", "--file", self.file(wt, "b.md", REPORT)),
+            ("pr-summary", "--file", self.file(wt, "s.md", "## Greeting\nsays hello\n")),
+        ]
+        for kind, *rest in submits:
+            self.f("submit", run, kind, *rest)
+            self.assertEqual("quick", self.meta(run)["lane"], kind)
+        self.code_review(run, head)
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertEqual([], self.events(run, "rerouted"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
