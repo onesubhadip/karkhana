@@ -999,6 +999,41 @@ class Spend(Base):
         self.assertIsNone(sp["tokens"])
         self.assertTrue(all(x["tokens"] is None for x in sp["roles"]))
 
+    def test_killed_agent_ends_at_its_last_activity(self):
+        run, _ = self.new()
+        r = fl.Store(str(self.repo)).run(run)
+        script = [(0, "created", ""),
+                  (10, "agent_started", "factory:builder"),            # killed: never finished
+                  (200, "agent_started", "factory:code-reviewer"),
+                  (400, "agent_finished", "factory:code-reviewer"),
+                  (500, "agent_started", "factory:planner"),           # open, no own activity after its start
+                  (600, "agent_started", "factory:security-reviewer"),
+                  (800, "agent_started", "factory:security-reviewer"), # restart closes the first attempt
+                  (900, "agent_finished", "factory:security-reviewer")]
+        events = [{"ts": self.ts(o), "kind": k, "detail": d} for o, k, d in script]
+        (r.dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        fl.write_json(r.dir / "heartbeat.json", {"ts": self.ts(1000), "tool": "Read"})
+        act = lambda o, who: json.dumps({"ts": self.ts(o), "who": who, "text": "Read x"})  # noqa: E731
+        lines = [act(50, "builder"), act(70, "builder"), act(300, "code-reviewer"), act(450, "planner"),
+                 act(620, "security-reviewer"), act(850, "security-reviewer"),
+                 json.dumps({"who": "builder", "ts": "bad"}), json.dumps({"who": "builder"}), json.dumps([1]),
+                 json.dumps({"who": 5, "ts": self.ts(900)}), "not json {",
+                 *[act(950, "orchestrator")] * 45]
+        (r.dir / "activity.jsonl").write_text("".join(line + "\n" for line in lines))
+        acts = []
+        for line in lines:
+            with contextlib.suppress(json.JSONDecodeError):
+                acts.append(json.loads(line))
+        t = lambda o: self.T0 + o  # noqa: E731
+        self.assertEqual([("builder", t(10), t(70)), ("code-reviewer", t(200), t(400)),
+                          ("planner", t(500), t(1000)), ("security-reviewer", t(600), t(620)),
+                          ("security-reviewer", t(800), t(900))],
+                         board.agent_intervals(events, self.ts(1000), acts))
+        sp = self.spend(run)
+        self.assertEqual(760, sp["agent_seconds"])
+        self.assertEqual({"builder": 60, "code-reviewer": 200, "planner": 500, "security-reviewer": 120},
+                         {x["role"]: x["seconds"] for x in sp["roles"]})
+
     def test_spend_marks_end_of_finished_runs(self):
         run, _ = self.new()
         r = fl.Store(str(self.repo)).run(run)

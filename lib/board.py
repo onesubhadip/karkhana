@@ -47,9 +47,10 @@ def age(ts: str | None) -> float:
 
 def activity(run: fl.Run, limit=40) -> list[dict]:
     try:
-        lines = (run.dir / "activity.jsonl").read_text(encoding="utf-8").splitlines()[-limit:]
+        lines = (run.dir / "activity.jsonl").read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return []
+    lines = lines[-limit:] if limit else lines
     out = []
     for line in lines:
         with contextlib.suppress(json.JSONDecodeError):
@@ -183,9 +184,31 @@ def usage(run: fl.Run) -> list[dict]:
     return out
 
 
-def agent_intervals(events: list[dict], last_activity: str | None) -> list[tuple[str, int, int]]:
+def own_activity(acts: list | None) -> dict[str, list[int]]:
+    """Activity epochs grouped by who logged them; entries without a string who or a valid ts are ignored."""
+    out: dict[str, list[int]] = {}
+    for a in acts or []:
+        if not (isinstance(a, dict) and isinstance(a.get("who"), str) and isinstance(a.get("ts"), str)):
+            continue
+        try:
+            out.setdefault(a["who"], []).append(epoch(a["ts"]))
+        except ValueError:
+            continue
+    return {who: sorted(ts) for who, ts in out.items()}
+
+
+def last_own(times: list[int], start: int, until: int | None) -> int | None:
+    """Latest of an agent's own activity times within [start, until], or None."""
+    return max((t for t in times if t >= start and (until is None or t <= until)), default=None)
+
+
+def agent_intervals(events: list[dict], last_activity: str | None,
+                    acts: list | None = None) -> list[tuple[str, int, int]]:
     """(role, start, end) in epoch seconds for each agent attempt, replayed from start/finish events.
-    One run never has two agents of the same type at once, so starts and finishes pair by type."""
+    One run never has two agents of the same type at once, so starts and finishes pair by type.
+    An attempt never finished (killed, still running, or closed by a restart of its role) ends at
+    its own last logged activity in `acts`, or, with none, at the restart or the run's last activity."""
+    own = own_activity(acts)
     open_: dict[str, int] = {}
     out: list[tuple[str, int, int]] = []
     for e in events:
@@ -198,8 +221,10 @@ def agent_intervals(events: list[dict], last_activity: str | None) -> list[tuple
             continue
         role = str(e.get("detail", "")).split(":", 1)[-1]
         if kind == "agent_started":
-            if role in open_:                  # restarted: the earlier attempt ends now
-                out.append((role, open_[role], max(open_[role], t)))
+            if role in open_:                  # restarted: the earlier attempt ends at its last activity, or now
+                start = open_[role]
+                last = last_own(own.get(role, []), start, t)
+                out.append((role, start, last if last is not None else max(start, t)))
             open_[role] = t
         elif role in open_:
             start = open_.pop(role)
@@ -209,7 +234,8 @@ def agent_intervals(events: list[dict], last_activity: str | None) -> list[tuple
     except ValueError:
         end = None
     for role, start in open_.items():
-        out.append((role, start, max(start, end if end is not None else start)))
+        last = last_own(own.get(role, []), start, end)
+        out.append((role, start, last if last is not None else max(start, end if end is not None else start)))
     return sorted(out, key=lambda x: (x[1], x[2]))
 
 
@@ -227,7 +253,7 @@ def union_seconds(intervals: list[tuple[str, int, int]]) -> int:
 
 def spend(run: fl.Run, events: list[dict], s: dict) -> dict:
     """Agent time and tokens. Fixed between file changes: elapsed time is left to the client."""
-    intervals = agent_intervals(events, s.get("last_activity"))
+    intervals = agent_intervals(events, s.get("last_activity"), activity(run, None))
     records = usage(run)
     roles: dict[str, dict] = {}
     first: dict[str, int] = {}
