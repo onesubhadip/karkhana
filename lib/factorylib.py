@@ -92,20 +92,59 @@ DEFAULT_CONFIG = {
             "path_globs": ["hooks/", "lib/hooks.py", ".claude/", ".github/", "auth/", "*/auth/*",
                            "*/security/*", "*/crypto/*"],
             "content_signals": [
-                # subprocess
+                # subprocess and dynamic code loading
                 r"\bsubprocess\b", r"\bos\.system\b", r"\bPopen\b", r"\bProcessBuilder\b",
                 r"\bRuntime\.getRuntime\(\)\.exec\b", r"\bshell\s*=\s*True\b", r"\bexec(Sync|File)?\(",
+                # ... Python (the compile pattern is the builtin only, not re.compile( or def compile()
+                r"\bos\.(popen|exec|spawn)\w*\(", r"\bcreate_subprocess_(exec|shell)\b", r"\bpty\.spawn\(",
+                r"\b__import__\(", r"\b(import_module|spec_from_file_location)\(", r"(?<![\w.])(?<!def )compile\(",
+                # ... Kotlin and JVM
+                r"\bClass\.forName\(", r"\b(ScriptEngine\w*|URLClassLoader)\b",
                 # file I/O
                 r"\bopen\(", r"\.(read|write)_(text|bytes)\(", r"\bFiles\.\w+\(", r"\bFile(Input|Output)Stream\b",
                 r"\bfs\.\w+\(",
+                # ... Python (archives cover Python and JVM)
+                r"\bshutil\.\w+\(",
+                r"\bos\.(remove|removedirs|rename|renames|replace|symlink|link|truncate|mkdir|makedirs)\(",
+                r"\.(unlink|rmdir|chmod|chown|symlink_to|hardlink_to)\(",
+                r"\b(tarfile|zipfile|ZipFile|ZipInputStream)\b", r"\bmk(s|d)?temp\(",
+                # ... Kotlin and JVM
+                r"\.(read|write|append)(Text|Bytes|Lines)\(",
+                r"\.(bufferedReader|bufferedWriter|printWriter|inputStream|outputStream)\(",
+                r"\.(forEachLine|useLines|deleteRecursively|copyRecursively|renameTo)\b",
+                r"\b(File(Reader|Writer)|RandomAccessFile)\b", r"\.mkdirs\(", r"\bcreateTemp(File|Directory)\(",
                 # network I/O
                 r"\burllib\b", r"\brequests\.\w+\(", r"\bhttp\.client\b", r"\bsocket\b", r"\bfetch\(",
                 r"\bHttpClient\b", r"\bURLConnection\b",
+                # ... Python (grpc covers Python and Kotlin)
+                r"\burlopen\(", r"\b(httpx|aiohttp|urllib3|pycurl)\b",
+                r"\b(smtplib|ftplib|telnetlib|paramiko|xmlrpc)\b", r"\b(http\.server|socketserver|websockets?)\b",
+                r"\basyncio\.(open_(unix_)?connection|start_(unix_)?server)\(", r"\bgrpc\b",
+                r"\b(ssl\.\w+|wrap_socket)\(",
+                # ... Python web handlers (Flask, FastAPI, Django)
+                r"@\w+\.(route|api_route|get|post|put|patch|delete|websocket)\(",
+                r"\brequest\.(args|form|files|json|get_json|values|data|GET|POST|body|query_params|cookies|headers)\b",
+                r"\burlpatterns\b",
+                # ... Kotlin and JVM
+                r"\bHttps?URLConnection\b", r"\b\w*Socket\w*\b", r"\.open(Connection|Stream)\(",
+                r"\b(OkHttpClient|Retrofit|RestTemplate|WebClient|RestClient)\b",
+                # ... Kotlin and JVM web handlers (Spring, JAX-RS/Retrofit, Ktor)
+                r"@(Get|Post|Put|Patch|Delete|Request)Mapping\b",
+                r"@(RequestBody|RequestParam|RequestHeader|RequestPart|PathVariable|RestController|Controller)\b",
+                r"@(GET|POST|PUT|PATCH|DELETE)\b", r"\bcall\.(receive\w*|parameters|request)\b", r"\bembeddedServer\(",
+                r"\brouting\s*\{",
                 # hooks
                 r"\bhookSpecificOutput\b", r"\b(PreToolUse|PostToolUse|UserPromptSubmit)\b",
                 # input parsing
-                r"\bjson\.loads?\(", r"\bpickle\.loads?\(", r"\byaml\.(unsafe_)?load\(", r"\beval\(",
+                r"\bjson\.loads?\(", r"\bpickle\.loads?\(", r"\byaml\.(full_|unsafe_)?load(_all)?\(", r"\beval\(",
                 r"\bJSON\.parse\(", r"\bObjectMapper\b", r"\b[Dd]eserializ\w*",
+                # ... Python
+                r"\b(marshal|dill|cloudpickle|joblib|torch)\.loads?\(", r"\b(Unpickler|read_pickle)\b",
+                r"\ballow_pickle\s*=\s*True\b", r"\b(xml\.(etree|dom|sax)|lxml|xmltodict)\b",
+                r"\b(etree|ElementTree|ET|minidom)\.(parse|fromstring|XML|iterparse|parseString)\(",
+                # ... Kotlin and JVM (decodeFromString<T> has no "(" after the name)
+                r"\bObjectInputStream\b", r"\breadObject\(", r"\bdecodeFrom\w+", r"\.fromJson\b", r"\.readValue\b",
+                r"\bjacksonObjectMapper\b", r"\bYaml\(", r"\b(DocumentBuilder|SAXParser|XMLInput|Transformer)Factory\b",
             ],
         },
     },

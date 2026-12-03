@@ -5,6 +5,7 @@ Agents are simulated by calling the same CLI they use. Run: python3 tests/test_f
 import contextlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -1240,6 +1241,113 @@ class Routing(Base):
         self.assertIn("'('", bad_regex[0])
         self.assertIn("invalid regular expression", bad_regex[0])
 
+
+    # Sample added lines that must call for the security review, by category and language. The
+    # "existing" groups cover the patterns that predate the Python and Kotlin additions.
+    SECURITY_SAMPLES = {
+        ("process and code loading", "existing"): [
+            "import subprocess", 'os.system("ls")', "Popen(args)", 'ProcessBuilder("ls")',
+            'Runtime.getRuntime().exec("ls")', "run(cmd, shell=True)", 'execSync("ls")',
+        ],
+        ("process and code loading", "python"): [
+            'os.popen("ls")', 'os.execvp("ls", ["ls"])', 'os.spawnl(os.P_WAIT, "/bin/ls")',
+            'await asyncio.create_subprocess_exec("ls")', 'pty.spawn("/bin/sh")', "m = __import__(name)",
+            "importlib.import_module(name)", "importlib.util.spec_from_file_location(n, p)",
+            'code = compile(src, "f", "exec")',
+        ],
+        ("process and code loading", "kotlin"): [
+            "Class.forName(name)", 'ScriptEngineManager().getEngineByName("js")', "URLClassLoader(arrayOf(url))",
+        ],
+        ("file I/O", "existing"): [
+            'open("x")', "p.read_text()", "Files.readAllBytes(p)", "FileInputStream(f)", "fs.readFileSync(p)",
+        ],
+        ("file I/O", "python"): [
+            "shutil.rmtree(d)", "os.remove(p)", "os.rename(a, b)", "os.makedirs(d)", "os.mkdir(d)",
+            "Path(p).unlink()", "os.chmod(p, 0o777)", "zipfile.ZipFile(p).extractall(d)", "d = tempfile.mkdtemp()",
+            "fd, p = tempfile.mkstemp()",
+        ],
+        ("file I/O", "kotlin"): [
+            "File(p).readText()", "File(p).writeText(s)", "file.readLines()", "file.appendBytes(b)",
+            "file.bufferedReader().use { }", "file.inputStream().use { }", "file.forEachLine { }",
+            "dir.deleteRecursively()", "FileReader(f)", 'RandomAccessFile(f, "rw")', "dir.mkdirs()",
+            'File.createTempFile("a", "b")', 'val d = createTempDirectory("x")',
+        ],
+        ("network I/O", "existing"): [
+            "urllib.request.urlopen(u)", "requests.get(u)", "import http.client", "import socket", "fetch(u)",
+            "HttpClient()", "URLConnection",
+        ],
+        ("network I/O", "python"): [
+            "urlopen(u).read()", "httpx.AsyncClient()", "aiohttp.ClientSession()", "import urllib3",
+            "smtplib.SMTP(host)", "paramiko.SSHClient()", "from http.server import HTTPServer",
+            "import socketserver", "websockets.connect(u)", "await asyncio.open_connection(h, p)",
+            "grpc.insecure_channel(t)", "s = ssl.wrap_socket(sock)", "ctx = ssl.create_default_context()",
+            "ctx.wrap_socket(sock)",
+        ],
+        ("network I/O", "kotlin"): [
+            "URL(u).openConnection() as HttpURLConnection", "Socket(host, port)", "ServerSocket(8080)",
+            "SocketChannel.open()", "OkHttpClient()", "Retrofit.Builder()", "RestTemplate()", "WebClient.create()",
+            "import io.grpc.ManagedChannelBuilder",
+        ],
+        ("web handlers", "python"): [
+            '@app.route("/upload", methods=["POST"])', '@app.post("/items")', '@router.get("/items/{id}")',
+            "data = request.get_json()", 'name = request.args["n"]', 'f = request.files["f"]',
+            'q = request.GET["q"]', "body = await request.json()", 'urlpatterns = [path("x/", view)]',
+        ],
+        ("web handlers", "kotlin"): [
+            '@PostMapping("/upload")', '@GetMapping("/items/{id}")', '@RequestMapping("/api")',
+            "fun upload(@RequestBody body: Upload) = repo.save(body)",
+            "fun item(@PathVariable id: Long) = repo.find(id)", "@RestController", '@GET("users/{id}")',
+            "val body = call.receive<Upload>()", 'val id = call.parameters["id"]',
+            "embeddedServer(Netty, port = 8080) {", "routing {",
+        ],
+        ("hooks", "existing"): ['{"hookSpecificOutput": {}}', "PreToolUse"],
+        ("input parsing", "existing"): [
+            "json.loads(s)", "pickle.loads(b)", "yaml.unsafe_load(s)", "eval(s)", "JSON.parse(s)",
+            "ObjectMapper()", "deserialize(b)",
+        ],
+        ("input parsing", "python"): [
+            "marshal.loads(b)", "torch.load(p)", "joblib.load(p)", "pd.read_pickle(p)",
+            "arr = np.load(p, allow_pickle=True)", "yaml.full_load(s)", "yaml.load_all(s, Loader=yaml.Loader)",
+            "yaml.load(s)", "import xml.etree.ElementTree as ET", "ET.fromstring(s)", "from lxml import etree",
+        ],
+        ("input parsing", "kotlin"): [
+            "ObjectInputStream(input).readObject()", "Json.decodeFromString<User>(s)",
+            "gson.fromJson(s, User::class.java)", "mapper.readValue<User>(s)", "jacksonObjectMapper()",
+            "Yaml().load<Map<String, Any>>(s)", "DocumentBuilderFactory.newInstance()",
+        ],
+    }
+
+    INNOCUOUS_LINES = [
+        "class B {}", "  int x;", "line 1", "x = 1", "echo hi", "on: push", "module x", "require y v1.0.0",
+        '{"dependencies": {"left-pad": "1.0.0"}}', "cfg = yaml.safe_load(s)", "# a comment about nothing",
+        "def total(items): return sum(i.price for i in items)", "data class User(val name: String, val age: Int)",
+        'fun greet(name: String) = "Hello, $name"', 's = name.replace("a", "b")', "path = Path(base) / name",
+        "val f = File(dir, name)", 'v = importlib.metadata.version("x")', "val list = mutableListOf<Int>()",
+        'logger.info("starting")', 'v = d.get("k")', "cache.post_process()", "@functools.lru_cache(maxsize=None)",
+        '@pytest.mark.parametrize("x", [1, 2])', "@property", "@dataclass", "@Test fun works() {}",
+        '@Deprecated("old")', 'rx = re.compile(r"[0-9]+")', "def compile(self):",
+        "with tempfile.TemporaryDirectory() as d:", "self.request_id = rid", "val routes = listOf(a)",
+        "val r = call.execute()",
+    ]
+
+    def test_default_security_signals_match_python_and_kotlin(self):
+        patterns = fl.DEFAULT_CONFIG["routing"]["security_review"]["content_signals"]
+        samples = [line for lines in self.SECURITY_SAMPLES.values() for line in lines]
+        for (category, language), lines in self.SECURITY_SAMPLES.items():
+            for line in lines:
+                with self.subTest(category=category, language=language, line=line):
+                    self.assertTrue(any(re.search(p, line) for p in patterns), line)
+        for p in patterns:
+            with self.subTest(pattern=p):
+                self.assertTrue(any(re.search(p, line) for line in samples), f"no sample matches {p}")
+
+    def test_default_security_signals_ignore_innocuous_lines(self):
+        patterns = fl.DEFAULT_CONFIG["routing"]["security_review"]["content_signals"]
+        for line in self.INNOCUOUS_LINES:
+            with self.subTest(line=line):
+                self.assertEqual([], [p for p in patterns if re.search(p, line)], line)
+
+
     def test_invalid_routing_config_is_explained(self):
         self.configure(routing={"quick_lane": {"max_changed_lines": True}})
         p = self.f("new", "--title", "x", stdin="y", ok=False)
@@ -1560,6 +1668,35 @@ class Routing(Base):
                 self.assertEqual(required, t["required"], t)
                 self.assertEqual("security" in required, bool(t["security_reasons"]), t)
                 self.assertEqual("jvm" in required, bool(t["jvm_reasons"]), t)
+
+    def test_security_required_by_python_and_kotlin_signals(self):
+        run, wt = self.new("python popen")
+        self.commit(wt, "src/b.py", 'os.popen("ls")\n')
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"], t)
+        self.assertTrue(t["security_reasons"][0].startswith("added lines match security signals: "), t)
+        kotlin = [
+            ("kotlin file read", "src/B.kt", "val text = File(p).readText()\n"),
+            ("spring handler", "src/Api.kt",
+             '@PostMapping("/upload")\nfun upload(@RequestBody body: Upload) = repo.save(body)\n'),
+        ]
+        for name, path, body in kotlin:
+            with self.subTest(name):
+                run, wt = self.new(name)
+                self.commit(wt, path, body)
+                t = self.triage(run)
+                self.assertEqual(["code", "security"], t["required"], t)
+                self.assertEqual([], t["jvm_reasons"], t)
+        run, wt = self.new("flask handler")
+        self.commit(wt, "src/app.py",
+                    '@app.route("/upload", methods=["POST"])\ndef upload():\n    return request.get_json()\n')
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"], t)
+        self.configure(routing={"security_review": {"content_signals": [r"\bnever_matches\b"]}})
+        run, wt = self.new("override")
+        self.commit(wt, "src/b.py", 'os.popen("ls")\n')
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
 
     def test_pr_body_and_board_explain_skipped_security(self):
         run, wt = self.to_build()
