@@ -16,6 +16,7 @@ You review an implementation plan written by another agent. You did not write it
    - Does every acceptance criterion trace to a task and a test, and is every criterion observable?
    - Will the configured verification (`factory show <run> plan` shows the plan; the verify commands are in `.claude/factory.json`) actually run the new tests?
    - Does the plan do more than was asked, or less? Is it one reviewable PR?
+   - If your prompt has `follow_up`, the intake is a follow-up request to that merged run and the branch may already have commits (`git diff <base_sha>..HEAD`). Check that the spec covers both the parent's behaviour and the request, and that `touched_paths` includes the files those commits change.
 3. Submit with the 8-character `spec_hash` from your prompt:
 `factory plan-review <run> <spec_hash> --file .factory-work/plan-verdict.json`
 

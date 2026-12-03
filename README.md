@@ -28,6 +28,8 @@ you: /factory:run "..."                                   orchestrator = your se
    * security and jvm reviews only when the diff calls for them (jvm also when the plan does)
 ```
 
+Small changes can skip the spec in the quick lane, and a follow-up can reuse a merged run's approved spec: see [Lanes and routing](#lanes-and-routing).
+
 ### The decisions that matter
 
 | Decision | Why |
@@ -66,6 +68,8 @@ It writes `.claude/factory.json`, proposes verification commands from your build
 |---|---|
 | `/factory:run <description>` | Start a feature. Mention a ticket key (`PRICE-123`) to link that ticket instead of creating one. |
 | `/factory:run <run-id>` | Resume a run. |
+| `/factory:run <description>`, asking for the quick lane | Start a small change with `--quick`: no spec or plan gates. The description needs an `## Acceptance criteria` list. See [Lanes and routing](#lanes-and-routing). |
+| `/factory:run` asking to follow up `<run-id>` | Start a follow-up of a merged run with `--follow-up <run-id>`: it reuses that run's approved spec while the change stays small. |
 | `/factory:approve <id> <code>` | Pass a human gate. Only you can type this. |
 | `/factory:epic <description>` | Split a big feature; `/factory:epic <epic-id>` dispatches ready items. |
 | `/factory:status` | What is running and what waits on you. |
@@ -73,7 +77,7 @@ It writes `.claude/factory.json`, proposes verification commands from your build
 
 To change a plan, reply with what you want instead of approving. After the build, reply with changes to the code the same way; for PR comments, `/factory:run <run-id>` and ask it to address them.
 
-From a terminal (`factory` is `<plugin folder>/bin/factory`): `factory doctor` checks the setup, `factory status` lists runs, `factory cancel <run> --reason "..."` stops one, `factory clean <run>` removes a finished run's worktree.
+From a terminal (`factory` is `<plugin folder>/bin/factory`): `factory new --title "..." --quick` or `--follow-up <run>` starts a run in those lanes, `factory doctor` checks the setup, `factory status` lists runs, `factory cancel <run> --reason "..."` stops one, `factory clean <run>` removes a finished run's worktree.
 
 ### Parallel factories
 
@@ -109,7 +113,7 @@ Credentials come from the environment of the shell that starts Claude Code, neve
 
 | When | What happens |
 |---|---|
-| Plan approved | A story is created with the spec's goal and the acceptance criteria, or the ticket you named is linked and gets a comment. It moves to `started`. |
+| Plan approved | A story is created with the spec's goal (a follow-up's request) and the acceptance criteria, or the ticket you named is linked and gets a comment. It moves to `started`. |
 | Epic item starts | The epic gets one Jira epic, created once; each item's story is its child. |
 | PR opened | PR title starts with the key; the ticket gets the PR link and moves to `pr_open`. |
 | PR updated | A short comment with the new commit. |
@@ -138,6 +142,23 @@ Also: `/` or `⌘K` to find any run, ticket or action; `n` for the next thing th
 
 To watch it move without spending tokens: `python3 tests/demo.py`, then open http://127.0.0.1:8790. `python3 tests/demo.py --record board.html` writes the same story as one self-contained page.
 
+## Lanes and routing
+
+Every run is in one of two lanes, recorded in the run and shown on the board. Code, not the model, decides when a run changes course: each check reads `git diff base..HEAD` and `.claude/factory.json`.
+
+- **Full lane**, the default: discovery, spec, plan review and your plan approval, then the build.
+- **Quick lane**, for a small change you can describe exactly: `factory new --quick`, or ask `/factory:run` for the quick lane. The request needs a description and an `## Acceptance criteria` heading with 1 to 15 bullets, or `factory new` refuses it. The request is the spec and its bullets are the acceptance criteria, so there are no plan gates: the run starts at the ticket or the build.
+
+**Quick-lane limits.** A quick run stays quick only while its diff is within `routing.quick_lane`: at most `max_changed_lines` changed lines (60), no changed `risk_paths`, and no added lines in `dependency_files`. It must also not call for the security or jvm reviewer. The check runs on every new commit, whenever `factory next`, `verify`, `review` or `pr` is called. A quick run that breaks a limit moves to the full lane and keeps its commits: it gets discovery, a spec, plan review and your approval, and the builder carries on from those commits. Until then `verify`, `review` and `pr` refuse the run and point to `factory next`. `factory triage <run>` shows the check under `quick_lane`.
+
+**Follow-ups.** `factory new --follow-up <run>`, or ask `/factory:run` to follow up a merged run. The parent must be merged, and its current spec approved and built. The follow-up copies that spec, plan, discovery and answers, and skips the plan gates on the strength of the parent's. Its acceptance criteria are the parent's plus the `## Acceptance criteria` bullets of the follow-up request, its ticket starts with the request, and its reviewers are told it is a follow-up. Plan feedback sends it to the planner at any time.
+
+**Follow-up size limit.** A follow-up skips the plan gates only while its diff stays within the same `routing.quick_lane` limits. When a commit breaks one, the run is marked (`plan_required` in its `run.json`, and one `plan_required` event naming the reasons) and keeps its commits. It goes to the planner, who folds the request into the parent's spec, then to plan review and your plan approval, and then the builder carries on from the existing commits. The check runs on each new commit, and the mark is never undone: a later commit that shrinks the diff does not bring the skip back. Until the spec changes, `verify`, `review` and `pr` refuse the run, and resubmitting the parent's spec unchanged is refused. The lane stays `full`; security and jvm reviews come from ordinary triage, as in any full run.
+
+**Security triage.** The code reviewer always runs. The security reviewer runs when a changed path matches `routing.security_review.path_globs` or an added line matches its `content_signals`; the jvm reviewer when `jvm_review` signals or the plan call for it. Otherwise the PR body says the review was skipped and why.
+
+**The same in every lane.** No lane skips `factory verify`, a code review of the final commit, or the merge gate. `factory pr` is refused until the checks pass and every required reviewer approved that commit, and only you can approve the merge. With `pr.status_command` set, or `pr.provider` `github`, that approval is refused until the host reports the PR as merged.
+
 ## Epics
 
 An epic is a dependency graph of ordinary runs, each with its own spec, reviews, ticket and PR.
@@ -160,9 +181,9 @@ See `examples/factory.java.json`. The file is validated on every use and `factor
 | `max_plan_rounds`, `max_fix_rounds` | Rejections before the run asks you (3 each). |
 | `max_agent_attempts` | Starts of one agent without any submission before the run asks you (3). |
 | `jvm_review.path_globs` | Latency-critical modules. Concurrency, stream, off-heap and `BigDecimal` signals in added lines, or `needs_jvm_review` in the plan, also trigger it. |
-| `routing.quick_lane.max_changed_lines` | Most lines (added plus removed, from `git diff base..HEAD`) a change may have and still be small enough for the quick lane (60). Exactly the limit is allowed; binary files count 0. `factory triage` reports this check under `quick_lane`, but the pipeline does not act on it yet. |
-| `routing.quick_lane.risk_paths` | Paths that keep a change out of the quick lane, such as CI, hooks, the factory config, auth and migrations. A pattern matches an exact path, a directory when it ends in `/`, or a glob over the full path where `*` crosses `/`. A file renamed out of a risk path still counts. Reported by `factory triage`, not yet acted on. |
-| `routing.quick_lane.dependency_files` | Build and lock files, such as `package.json`, `requirements*.txt`, `pom.xml` and `go.mod`. Any added line in one counts as a new dependency. A pattern matches the file name in any directory (`package.json` matches `web/package.json`) or the full path. Reported by `factory triage`, not yet acted on. |
+| `routing.quick_lane.max_changed_lines` | Most lines (added plus removed, from `git diff base..HEAD`) a change may have and still be small enough for the quick lane (60). Exactly the limit is allowed; binary files count 0. A quick run over it moves to the full lane, and a follow-up over it goes through the plan gates (see [Lanes and routing](#lanes-and-routing)). `factory triage` reports the check under `quick_lane`. |
+| `routing.quick_lane.risk_paths` | Paths that keep a change out of the quick lane, such as CI, hooks, the factory config, auth and migrations. A pattern matches an exact path, a directory when it ends in `/`, or a glob over the full path where `*` crosses `/`. A file renamed out of a risk path still counts. Changing one moves a quick run to the full lane and sends a follow-up through the plan gates. |
+| `routing.quick_lane.dependency_files` | Build and lock files, such as `package.json`, `requirements*.txt`, `pom.xml` and `go.mod`. Any added line in one counts as a new dependency. A pattern matches the file name in any directory (`package.json` matches `web/package.json`) or the full path. A new dependency moves a quick run to the full lane and sends a follow-up through the plan gates. |
 | `routing.security_review.path_globs` | Paths that call for the security reviewer, such as hooks, `.claude/`, CI and auth. A pattern matches an exact path, a directory when it ends in `/`, or a glob over the full path where `*` crosses `/`. A file renamed out of one of these paths still counts. The reason shows in `factory triage` under `security_reasons`. |
 | `routing.security_review.content_signals` | Regular expressions (subprocess, file and network I/O, hooks, input parsing) that call for the security reviewer when any added line matches. Only added lines are scanned, so deleting risky code does not call for it. Each must compile. The defaults also cover common Python and Kotlin/JVM APIs, including dynamic code loading and web request handlers; a list you set replaces the defaults rather than extending them. With no matching path or added line, only the code reviewer runs, and the PR body says the security review was skipped. |
 | `pr.provider` | `github` (uses `gh`), `command` (any host: your script gets `{branch} {base} {title} {body_file}` and prints the PR URL), `manual`, or `none` for a local trial. |
@@ -180,7 +201,7 @@ Agents pin their model and effort, so a cheap orchestrator session does not make
 - **Hooks are guard rails, not a security boundary.** They match command text and file paths. A determined process could get round them, and a build step executes repository code. Keep branch protection, required human approvals and CI on the server.
 - `factory approve` refuses to run without a terminal, which stops agents' shells; it does not stop deliberate circumvention.
 - The orchestrator session may write only to `.factory-work/` inside a run's worktree. Edit a run's code yourself in your editor, not in that session.
-- Tested (`python3 tests/test_factory.py`, 54 tests): the state machine, every gate, disputes and stalls, the quality contracts, hook rules, token and time accounting, Jira against a fake server, epics, board data and the dashboard server. The board was driven in headless Chrome against the live demo, in both themes and at phone width. **Not tested: a full run with live agents**, a real Jira site, a real `gh` or Bitbucket PR, `--bg` launch, or Windows.
+- Tested (`python3 tests/test_factory.py`): the state machine, every gate, every lane end to end through the CLI, disputes and stalls, the quality contracts, hook rules, token and time accounting, Jira against a fake server, epics, board data and the dashboard server. The board was driven in headless Chrome against the live demo, in both themes and at phone width. **Not tested: a full run with live agents**, a real Jira site, a real `gh` or Bitbucket PR, `--bg` launch, or Windows.
 - On Windows, if `python3` is not on PATH, change `hooks/hooks.json`.
 - If your organisation manages Claude Code, plugins, hooks or background sessions may be restricted. With sandboxing on, writes to `.git/factory` may need allowing.
 
@@ -198,4 +219,6 @@ hooks/           hooks.json
 lib/             factorylib.py (state machine) tracker.py (Jira) cli.py hooks.py board.py dashboard.py web/
 bin/factory      CLI, on PATH inside Claude Code while the plugin is enabled
 tests/           end-to-end tests with simulated agents and a fake Jira, and demo.py
+CHANGELOG.md     what changed in each release
+CHANGES.md       the 2.0 review write-up
 ```

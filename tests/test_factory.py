@@ -35,6 +35,13 @@ BAD = {"verdict": "changes_requested", "summary": "no",
 QUICK_CRITERIA = ["greet() returns hello", "greet is covered by a test"]
 QUICK_INTAKE = "Add a greeting helper to src.\n\n## Acceptance criteria\n" + "".join(f"- {c}\n" for c in QUICK_CRITERIA)
 FOLLOW_INTAKE = "Also log each greeting.\n\n## Acceptance criteria\n- greetings are logged\n- it works\n"
+# A spec that folds the follow-up request into the parent's.
+FOLD_PLAN = {"touched_paths": ["src/"], "acceptance_criteria": ["it works", "greetings are logged"]}
+
+
+def numbered_lines(n):
+    """n distinct lines of text: a diff of exactly n changed lines when added to a new file."""
+    return "".join(f"line {i}\n" for i in range(n))
 
 
 def verdict_for(reviewer, v, n_criteria=1):
@@ -582,6 +589,15 @@ class Tracker(Base):
         issues = [c[2]["fields"] for c in self.jira.find("POST", "/rest/api/3/issue")]
         self.assertEqual(["Epic", "Story", "Story"], [f["issuetype"]["name"] for f in issues])
         self.assertEqual([None, "PRICE-1", "PRICE-1"], [f.get("parent", {}).get("key") for f in issues])
+
+    def test_full_run_ticket_body_unchanged(self):
+        self.configure(tracker={"provider": "command", "command": {"create": ["echo", "PRICE-9 https://t.example/9"]}})
+        run, _ = self.to_ticket()
+        self.f("ticket", run)
+        body = (self.repo / ".git" / "factory" / "runs" / run / "artifacts" / "ticket-body.md").read_text()
+        self.assertEqual(f"x\n\n## Acceptance criteria\n- it works\n\n"
+                         f"Delivered by software factory run `{run}` on branch `factory/{run}`.\n"
+                         "The approved spec and every review are attached to the pull request.", body)
 
     def test_doctor_reports_tracker_and_config(self):
         self.use_jira()
@@ -1482,7 +1498,7 @@ class Routing(Base):
         return self.store().run(run).quick_lane()
 
     def lines(self, n):
-        return "".join(f"line {i}\n" for i in range(n))
+        return numbered_lines(n)
 
     def main_commit(self, path, body):
         (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
@@ -1828,7 +1844,7 @@ class QuickLane(Base):
         return [e for e in self.store().run(run).events() if e["kind"] == kind]
 
     def lines(self, n):
-        return "".join(f"line {i}\n" for i in range(n))
+        return numbered_lines(n)
 
     def test_quick_intake_criteria_parsing(self):
         text = ("Make it better.\n\n"
@@ -1876,11 +1892,14 @@ class QuickLane(Base):
             self.store().create_run("t", "please add a thing", fetch=False, lane="quick")
         self.assertEqual("full", self.store().create_run("t", "please add a thing", fetch=False).lane)
 
-    def test_new_quick_hidden_from_help(self):
-        self.assertNotIn("--quick", self.f("new", "--help").stdout)
+    def test_new_quick_in_help(self):
+        self.assertIn("--quick", self.f("new", "--help").stdout)
         run, _ = self.new_quick()
         self.assertEqual("quick", self.meta(run)["lane"])
         self.assertEqual("full", self.meta(self.new()[0])["lane"])
+
+    def test_no_suppressed_options(self):
+        self.assertFalse("SUPPRESS" in (ROOT / "lib" / "cli.py").read_text(), "lib/cli.py hides an option")
 
     def build_json(self, run):
         return json.loads((self.run_dir(run) / "artifacts" / "build.json").read_text())
@@ -2155,12 +2174,12 @@ class FollowUp(Base):
     def meta(self, run):
         return json.loads((self.run_dir(run) / "run.json").read_text())
 
-    def done_run(self, title="parent thing"):
+    def done_run(self, title="parent thing", spec=SPEC):
         """A full run with one discovery question and its answer, driven to done."""
         run, wt = self.new(title)
         self.discover(run, ["which desk?"])
         self.f("submit", run, "answers", stdin="rates desk")
-        self.spec(run, wt)
+        self.spec(run, wt, spec)
         self.plan_review(run)
         self.human(self.nxt(run)["approval_command"])
         self.commit(wt, "src/B.java", "class B {}\n")
@@ -2308,6 +2327,17 @@ class FollowUp(Base):
         n = self.nxt(run)
         self.assertEqual(("build", self.REASON), (n["stage"], n["reason"]))
 
+    def test_follow_up_ticket_goal_is_the_request(self):
+        parent, _ = self.done_run(spec=SPEC.replace("## Goal\nx\n", "## Goal\nParent goal: greet users\n"))
+        self.configure(tracker={"provider": "command", "command": {"create": ["echo", "PRICE-9 https://t.example/9"]}})
+        run, _ = self.new_follow_up(parent)
+        self.f("ticket", run)
+        body = (self.run_dir(run) / "artifacts" / "ticket-body.md").read_text()
+        self.assertTrue(body.startswith(f"Follow-up to run `{parent}`.\n\nAlso log each greeting."), body)
+        self.assertNotIn("Parent goal", body)
+        for c in self.CRITERIA:
+            self.assertIn(f"- {c}", body)
+
     def test_follow_up_still_needs_verify_reviews_and_merge_gate(self):
         parent, _ = self.done_run()
         run, wt = self.new_follow_up(parent)
@@ -2394,12 +2424,428 @@ class FollowUp(Base):
         self.assertEqual(("pending", "pending"), (g["plan_review"], g["plan_approval"]))
         self.assertEqual("spec", self.nxt(run)["stage"])
 
-    def test_follow_up_hidden_from_help(self):
-        self.assertNotIn("--follow-up", self.f("new", "--help").stdout)
+    def head(self, wt):
+        return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+
+    def commits(self, run, wt):
+        return sh(["git", "rev-list", f"{self.meta(run)['base_sha']}..HEAD"], wt).stdout.split()
+
+    def events(self, run, kind):
+        return [e for e in self.store().run(run).events() if e["kind"] == kind]
+
+    def assert_fold_step(self, n, parent, reason):
+        """The planner step that folds the follow-up request into the parent's spec."""
+        self.assertEqual(("spec", "factory:planner", True, parent),
+                         (n["stage"], n.get("agent"), n.get("revise"), n.get("follow_up")), n)
+        self.assertTrue(any(reason in r for r in n["plan_required"]), n)
+
+    def test_follow_up_steps_carry_follow_up(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual(("review", parent), (n["stage"], n.get("follow_up")), n)
+        self.assertIn(f'"follow_up": "{parent}"', n["prompt"])
+        full, fwt = self.to_build("full thing")
+        self.commit(fwt, "src/B.java", "class B {}\n")
+        self.report(full, fwt)
+        self.f("verify", full)
+        n = self.nxt(full)
+        self.assertEqual("review", n["stage"])
+        self.assertNotIn("follow_up", n)
+        self.assertNotIn("follow_up", n["prompt"])
+
+    def test_follow_up_at_limit_skips_plan_gates(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/big.txt", numbered_lines(60))
+        n = self.nxt(run)
+        self.assertEqual(("build", self.REASON), (n["stage"], n["reason"]))
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("verify", run)
+        self.assertEqual("review", self.nxt(run)["stage"])
+        self.assertEqual([], self.events(run, "plan_required"))
+        self.assertNotIn("plan_required", self.meta(run))
+
+    def test_oversized_follow_up_goes_through_plan_gates(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        head, count = self.head(wt), len(self.commits(run, wt))
+        n = self.nxt(run)
+        self.assert_fold_step(n, parent, "61 changed lines, over the limit of 60")
+        marks = self.events(run, "plan_required")
+        self.assertEqual(1, len(marks))
+        self.assertIn("61 changed lines, over the limit of 60", marks[0]["detail"])
+        self.assertEqual(n["plan_required"], self.meta(run)["plan_required"])
+        self.assertEqual("full", self.meta(run)["lane"])
+        self.assertEqual([], self.events(run, "rerouted"))
+        self.assertEqual((head, count), (self.head(wt), len(self.commits(run, wt))))
+        self.assert_fold_step(self.nxt(run), parent, "61 changed lines")
+        self.assertEqual(1, len(self.events(run, "plan_required")), "a second next adds no event")
+
+        p = self.f("submit", run, "spec", "--file", self.file(wt, "spec.md", SPEC),
+                   "--meta", self.file(wt, "plan.json", PLAN), ok=False)
+        self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+        self.assertIn("fold the follow-up request", p.stderr)
+        self.assert_fold_step(self.nxt(run), parent, "61 changed lines")
+
+        self.spec(run, wt, SPEC + "Also log each greeting.\n", FOLD_PLAN)
+        n = self.nxt(run)
+        self.assertEqual(("plan_review", "factory:plan-reviewer", parent),
+                         (n["stage"], n.get("agent"), n.get("follow_up")), n)
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_plan_approval", gate["stage"], gate)
+        self.human(gate["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        self.assertEqual((head, count), (self.head(wt), len(self.commits(run, wt))))
+        self.assertEqual(1, len(self.events(run, "plan_required")))
+
+    def test_follow_up_size_reasons(self):
+        parent, _ = self.done_run()
+        cases = [("risk path", "lib/hooks.py", "x = 1\n", "risk path changed: lib/hooks.py"),
+                 ("dependency", "package.json", '{"name": "x"}\n', "new dependency: lines added to package.json")]
+        for name, path, body, reason in cases:
+            with self.subTest(name):
+                run, wt = self.new_follow_up(parent, title=name)
+                self.commit(wt, path, body)
+                self.assert_fold_step(self.nxt(run), parent, reason)
+                self.assertEqual([reason], self.meta(run)["plan_required"])
+                self.assertEqual([reason], [e["detail"] for e in self.events(run, "plan_required")])
+
+    def test_follow_up_fix_commit_over_limit(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"], n)
+        self.f("review", run, "code", n["sha"],
+               stdin=json.dumps(verdict_for("code", BAD, len(n["acceptance_criteria"]))))
+        n = self.nxt(run)
+        self.assertEqual(("build", "address review findings"), (n["stage"], n["reason"]))
+        self.assertNotIn("plan_required", self.meta(run))
+        self.commit(wt, "src/big.txt", numbered_lines(60))
+        self.assert_fold_step(self.nxt(run), parent, "61 changed lines, over the limit of 60")
+
+    def test_revert_does_not_undo_plan_required(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        self.assert_fold_step(self.nxt(run), parent, "61 changed lines")
+        sh(["git", "rm", "-q", "src/big.txt"], wt)
+        sh(["git", "commit", "-qm", "revert"], wt)
+        self.assert_fold_step(self.nxt(run), parent, "61 changed lines")
+        self.assertEqual(1, len(self.events(run, "plan_required")))
+
+    def test_oversized_follow_up_refused_by_verify_review_pr(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        head = self.head(wt)
+        approve = json.dumps(verdict_for("code", OK, len(self.CRITERIA)))
+        for args in (("verify", run), ("verify", run), ("review", run, "code", head), ("pr", run)):
+            with self.subTest(args[0]):
+                p = self.f(*args, stdin=approve, ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("goes through the plan gates", p.stderr)
+                self.assertIn("61 changed lines, over the limit of 60", p.stderr)
+                self.assertIn(f"factory next {run}", p.stderr)
+        self.assertEqual(1, len(self.events(run, "plan_required")))
+        art = self.run_dir(run) / "artifacts"
+        self.assertFalse((art / "verify" / f"{head[:12]}.json").exists())
+        self.assertFalse((art / "reviews" / f"{head[:12]}-code.json").exists())
+        self.assertFalse((art / "pr.json").exists())
+
+    def test_agents_cannot_set_or_clear_plan_required(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        head = self.head(wt)
+        for args in (("submit", run, "build-report", "--plan-required", "x"),
+                     ("review", run, "code", head, "--plan-required", "x")):
+            p = self.f(*args, stdin=REPORT, ok=False)
+            self.assertEqual(2, p.returncode, args)
+            self.assertIn("unrecognized arguments: --plan-required", p.stderr)
+            self.assertNotIn("plan_required", self.meta(run))
+        submits = [
+            ("discovery", "--file", self.file(wt, "d.md", "found"), "--meta", self.file(wt, "q.json", [])),
+            ("answers", "--file", self.file(wt, "a.md", "rates desk")),
+            ("spec", "--file", self.file(wt, "spec.md", SPEC), "--meta", self.file(wt, "plan.json", PLAN)),
+            ("build-report", "--file", self.file(wt, "b.md", REPORT)),
+            ("pr-summary", "--file", self.file(wt, "s.md", "## Log\nlogs greetings\n")),
+        ]
+        for kind, *rest in submits:
+            self.f("submit", run, kind, *rest)
+            self.assertNotIn("plan_required", self.meta(run), kind)
+        self.f("review", run, "code", head, stdin=json.dumps(verdict_for("code", OK, len(self.CRITERIA))))
+        self.assertNotIn("plan_required", self.meta(run))
+        self.assertEqual([], self.events(run, "plan_required"))
+
+        marked, mwt = self.new_follow_up(parent, title="marked")
+        self.commit(mwt, "src/big.txt", numbered_lines(61))
+        self.nxt(marked)
+        reasons = self.meta(marked)["plan_required"]
+        self.assertTrue(reasons)
+        for kind, name, body in (("build-report", "b.md", REPORT), ("pr-summary", "s.md", "## Log\nlogs\n")):
+            self.f("submit", marked, kind, "--file", self.file(mwt, name, body))
+            self.assertEqual(reasons, self.meta(marked)["plan_required"], kind)
+        self.assertEqual(1, len(self.events(marked, "plan_required")))
+
+    def test_board_oversized_follow_up(self):
+        parent, _ = self.done_run()
+        run, wt = self.new_follow_up(parent)
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        self.assertEqual("spec", self.nxt(run)["stage"])
+        r = self.store().run(run)
+        c = board.describe(r)
+        g = {x["key"]: x for x in c["gates"]}
+        for key in ("plan_review", "plan_approval"):
+            self.assertNotEqual("inherited", g[key]["state"], key)
+            self.assertNotIn("Inherited", g[key]["note"], key)
+        self.assertEqual(("pending", "pending"), (g["plan_review"]["state"], g["plan_approval"]["state"]))
+        texts = [x["text"] for x in board.feed(r)]
+        self.assertTrue(any("Follow-up too large to skip the plan gates" in t
+                            and "61 changed lines, over the limit of 60" in t for t in texts), texts)
+        self.assertEqual("plan", c["timeline"][-1]["column"])
+        # The plan column starts at the event itself, not when the board happened to look.
+        events = [{"ts": "2026-12-01T10:00:00Z", "kind": "created", "detail": ""},
+                  {"ts": "2026-12-01T10:05:00Z", "kind": "plan_required", "detail": "61 changed lines"}]
+        self.assertEqual([("build", "2026-12-01T10:00:00Z"), ("plan", "2026-12-01T10:05:00Z")],
+                         [(x["column"], x["start"]) for x in board.timeline(r, events, "plan", False)])
+
+    def test_agent_prompts_know_follow_ups(self):
+        text = {name: (ROOT / "agents" / f"{name}.md").read_text() for name in ("code-reviewer", "planner",
+                                                                              "plan-reviewer", "builder")}
+        # One paragraph (a line of the step list) tells the reviewer how to read outside_plan.
+        self.assertTrue(any("follow_up" in line and "outside_plan" in line
+                            for line in text["code-reviewer"].splitlines()))
+        self.assertIn("follow_up", text["planner"])
+        self.assertIn("plan_required", text["planner"])
+        self.assertIn("follow_up", text["plan-reviewer"])
+        self.assertIn("or was sent through the plan gates", text["builder"])
+
+    def test_follow_up_in_help(self):
+        self.assertIn("--follow-up RUN", self.f("new", "--help").stdout)
         parent, _ = self.done_run()
         run, _ = self.new_follow_up(parent)
         self.assertEqual((parent, "full"), (self.meta(run)["follow_up"], self.meta(run)["lane"]))
 
+
+class EndToEnd(Base):
+    """Every lane driven only through the CLI, as the orchestrator and its agents drive it, to done."""
+
+    def art(self, run):
+        return self.repo / ".git" / "factory" / "runs" / run / "artifacts"
+
+    def meta(self, run):
+        return json.loads((self.art(run).parent / "run.json").read_text())
+
+    def head(self, wt):
+        return sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+
+    def commits(self, run, wt):
+        return sh(["git", "rev-list", f"{self.meta(run)['base_sha']}..HEAD"], wt).stdout.split()
+
+    def new_run(self, *args, intake="please add a thing", title="e2e thing"):
+        d = json.loads(self.f("new", "--title", title, *args, stdin=intake).stdout)
+        return d["run"], Path(d["worktree"])
+
+    def review(self, run):
+        """Every reviewer the review step asks for approves, accounting for each criterion."""
+        n = self.nxt(run)
+        self.assertEqual("review", n["stage"], n)
+        for a in n["agents"]:
+            r = a.split(":")[1].split("-")[0]
+            self.f("review", run, r, n["sha"],
+                   stdin=json.dumps(verdict_for(r, OK, len(n["acceptance_criteria"]))))
+        return n
+
+    def to_merge_gate(self, run, wt):
+        """From committed work to the merge gate: report, verify, reviews, PR. Returns (review step, gate)."""
+        self.report(run, wt)
+        self.assertEqual("verify", self.nxt(run)["stage"])
+        self.f("verify", run)
+        step = self.review(run)
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.f("pr", run)
+        gate = self.nxt(run)
+        self.assertEqual(("awaiting_merge", True), (gate["stage"], gate.get("needs_human")), gate)
+        return step, gate
+
+    def ship(self, run, wt):
+        """to_merge_gate(), then the human approves the merge. Returns the review step."""
+        step, gate = self.to_merge_gate(run, wt)
+        self.human(gate["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        return step
+
+    def full_done(self, title="parent thing"):
+        run, wt = self.to_build(title)
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.ship(run, wt)
+        return run
+
+    def assert_invariants(self, run):
+        """What every lane ends with: passing checks and a code review at the merged head, and the
+        human's merge approval for that head recorded before the merge."""
+        self.assertEqual("done", self.nxt(run)["stage"])
+        art = self.art(run)
+        head = json.loads((art / "pr.json").read_text())["sha"]
+        rec = json.loads((art / "verify" / f"{head[:12]}.json").read_text())
+        self.assertEqual((head, True), (rec["sha"], rec["passed"]))
+        code = json.loads((art / "reviews" / f"{head[:12]}-code.json").read_text())
+        self.assertEqual((head, "approve"), (code["sha"], code["verdict"]))
+        merge = [a for a in json.loads((art / "approvals.json").read_text()) if a["stage"] == "awaiting_merge"]
+        self.assertEqual([head], [a["key"] for a in merge])
+        events = fl.Store(str(self.repo)).run(run).events()
+        approved = [i for i, e in enumerate(events)
+                    if e["kind"] == "approved" and e["detail"].startswith("awaiting_merge by human via")]
+        merged = [i for i, e in enumerate(events) if e["kind"] == "merged"]
+        self.assertEqual(1, len(approved), events)
+        self.assertEqual(1, len(merged), events)
+        self.assertLess(approved[0], merged[0])
+
+    def test_e2e_quick_run_passes(self):
+        run, wt = self.new_run("--quick", intake=QUICK_INTAKE)
+        n = self.nxt(run)
+        self.assertEqual(("build", "factory:builder"), (n["stage"], n["agent"]))
+        self.commit(wt, "src/greet.txt", "hello\n")
+        step = self.ship(run, wt)
+        self.assertEqual(QUICK_CRITERIA, step["acceptance_criteria"])
+        self.assertEqual("quick", self.meta(run)["lane"])
+        self.assertFalse((self.art(run) / "spec.md").exists())
+        self.assert_invariants(run)
+
+    def test_e2e_quick_run_rerouted_keeps_commits(self):
+        run, wt = self.new_run("--quick", intake=QUICK_INTAKE)
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        big = self.head(wt)
+        self.assertEqual("discovery", self.nxt(run)["stage"])
+        self.assertEqual("full", self.meta(run)["lane"])
+        self.discover(run)
+        self.spec(run, wt)
+        self.plan_review(run)
+        self.human(self.nxt(run)["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        self.commit(wt, "src/B.java", "class B {}\n")
+        step = self.ship(run, wt)
+        self.assertEqual(PLAN["acceptance_criteria"], step["acceptance_criteria"])
+        self.assertIn(big, self.commits(run, wt))
+        self.assert_invariants(run)
+
+    def test_e2e_follow_up_of_merged_run(self):
+        parent = self.full_done()
+        run, wt = self.new_run("--follow-up", parent, intake=FOLLOW_INTAKE, title="follow up")
+        n = self.nxt(run)
+        self.assertEqual(("build", FollowUp.REASON), (n["stage"], n["reason"]))
+        self.commit(wt, "src/Log.java", "class Log {}\n")
+        step = self.ship(run, wt)
+        self.assertEqual((FollowUp.CRITERIA, parent), (step["acceptance_criteria"], step["follow_up"]))
+        self.assertFalse((self.art(run) / "plan-reviews.json").exists())
+        self.assertNotIn("plan_required", self.meta(run))
+        self.assert_invariants(parent)
+        self.assert_invariants(run)
+
+    def test_e2e_oversized_follow_up_keeps_commits(self):
+        parent = self.full_done()
+        run, wt = self.new_run("--follow-up", parent, intake=FOLLOW_INTAKE, title="big follow up")
+        self.commit(wt, "src/big.txt", numbered_lines(61))
+        big = self.head(wt)
+        n = self.nxt(run)
+        self.assertEqual(("spec", "factory:planner", parent), (n["stage"], n["agent"], n["follow_up"]))
+        self.assertIn("61 changed lines, over the limit of 60", n["plan_required"])
+        self.spec(run, wt, SPEC + "Also log each greeting.\n", FOLD_PLAN)
+        self.assertEqual("plan_review", self.nxt(run)["stage"])
+        self.plan_review(run)
+        gate = self.nxt(run)
+        self.assertEqual("awaiting_plan_approval", gate["stage"], gate)
+        self.human(gate["approval_command"])
+        n = self.nxt(run)
+        self.assertEqual(("build", "implement the approved plan"), (n["stage"], n["reason"]))
+        step = self.ship(run, wt)
+        self.assertEqual(FOLD_PLAN["acceptance_criteria"], step["acceptance_criteria"])
+        self.assertIn(big, self.commits(run, wt))
+        self.assertEqual("full", self.meta(run)["lane"])
+        self.assert_invariants(run)
+
+    def test_e2e_full_run_security_skipped(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        step = self.ship(run, wt)
+        self.assertEqual(["factory:code-reviewer"], step["agents"])
+        self.assertNotIn("follow_up", step)
+        self.assertIn("security review: skipped", self.f("show", run, "pr-body").stdout)
+        self.assert_invariants(run)
+
+    def test_e2e_merge_gate_refuses_open_then_accepts_merged(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        _, gate = self.to_merge_gate(run, wt)
+        MergeGate.fake_host(self, "OPEN")
+        out = self.human(gate["approval_command"])
+        self.assertIn("block", out)
+        self.assertIn("OPEN", out)
+        self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+        self.assertNotIn("merged", json.loads((self.art(run) / "pr.json").read_text()))
+        self.assertEqual([], [a for a in json.loads((self.art(run) / "approvals.json").read_text())
+                              if a["stage"] == "awaiting_merge"])
+        MergeGate.fake_host(self, "MERGED 2026-12-01T10:00:00Z")
+        self.human(self.nxt(run)["approval_command"])
+        self.assertEqual("done", self.nxt(run)["stage"])
+        self.assertEqual("2026-12-01T10:00:00Z", json.loads((self.art(run) / "pr.json").read_text())["merged"])
+        self.assertEqual(2, len(MergeGate.host_calls(self)))
+        self.assert_invariants(run)
+
+    def test_no_lane_skips_verify_review_or_merge_gate(self):
+        for lane in ("quick", "follow-up", "full"):
+            with self.subTest(lane):
+                if lane == "quick":
+                    run, wt = self.new_run("--quick", intake=QUICK_INTAKE, title="quick gates")
+                elif lane == "follow-up":
+                    run, wt = self.new_run("--follow-up", self.full_done(), intake=FOLLOW_INTAKE,
+                                           title="follow-up gates")
+                else:
+                    run, wt = self.to_build("full gates")
+                self.commit(wt, "src/greet.txt", "hello\n")
+                self.report(run, wt)
+                p = self.f("pr", run, ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("gates not satisfied; run is at stage verify", p.stderr)
+                self.f("verify", run)
+                p = self.f("pr", run, ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("gates not satisfied; run is at stage review", p.stderr)
+                self.assertFalse((self.art(run) / "pr.json").exists())
+                self.review(run)
+                self.f("pr", run)
+                gate = self.nxt(run)
+                self.assertEqual(("awaiting_merge", True), (gate["stage"], gate.get("needs_human")), gate)
+                p = self.f("approve", run, gate["approval_command"].split()[-1], ok=False)
+                self.assertEqual(2, p.returncode, p.stdout + p.stderr)
+                self.assertIn("your own terminal", p.stderr)
+                self.assertEqual("awaiting_merge", self.nxt(run)["stage"])
+                self.assertNotIn("merged", json.loads((self.art(run) / "pr.json").read_text()))
+
+class Release(unittest.TestCase):
+    def test_version_and_changelog(self):
+        self.assertEqual("2.2.0", json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"])
+        self.assertRegex((ROOT / "CHANGELOG.md").read_text(), r"(?m)^##\s+\[?2\.2\.0\b")
+        readme = (ROOT / "README.md").read_text()
+        for word in ("--quick", "--follow-up", "routing.quick_lane", "plan gates"):
+            self.assertIn(word, readme)
+        for stale in ("not yet acted on", "does not act on it yet"):
+            self.assertNotIn(stale, readme)
+        skill = (ROOT / "skills" / "run" / "SKILL.md").read_text()
+        for word in ("--quick", "--follow-up", "plan gates"):
+            self.assertIn(word, skill)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

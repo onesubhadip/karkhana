@@ -52,8 +52,13 @@ def parser():
     n.add_argument("--base")
     n.add_argument("--ticket", help="link an existing ticket, e.g. PRICE-123, instead of creating one")
     n.add_argument("--launch", action="store_true", help="also start a background Claude session")
-    n.add_argument("--quick", action="store_true", help=argparse.SUPPRESS)
-    n.add_argument("--follow-up", dest="follow_up", help=argparse.SUPPRESS)
+    n.add_argument("--quick", action="store_true",
+                   help="quick lane: a small change whose intake has a description and an '## Acceptance "
+                        "criteria' list; no spec or plan gates, and the run moves to the full lane if its diff "
+                        "breaks a routing.quick_lane limit")
+    n.add_argument("--follow-up", dest="follow_up", metavar="RUN",
+                   help="follow up a merged run: reuse its approved spec and skip the plan gates while the diff "
+                        "stays within routing.quick_lane limits")
     for name in ("next", "verify", "pr", "triage", "ticket", "clean"):
         x = s.add_parser(name)
         x.add_argument("run")
@@ -219,7 +224,8 @@ def main(argv) -> int:
                 launch(run, True)
         elif a.cmd == "next":
             # The only caller of next() that may change the lane: a quick run whose head breaks a
-            # limit moves to the full lane before its next step is decided. next() itself stays a read.
+            # limit moves to the full lane, and a follow-up whose head breaks one is marked to go
+            # through the plan gates, before its next step is decided. next() itself stays a read.
             run = store.run(a.run)
             run.reroute()
             out(run.next())

@@ -34,7 +34,7 @@ SPEC_SECTIONS = {
 LANES = ("full", "quick")
 # Events that mean the run moved forward. Agent attempts are counted since the last one.
 PROGRESS = {"created", "submitted", "plan_review", "review", "verify", "approved", "feedback",
-            "pr", "ticket", "merged", "rerouted"}
+            "pr", "ticket", "merged", "rerouted", "plan_required"}
 
 DEFAULT_CONFIG = {
     "base_branch": "main",
@@ -686,6 +686,15 @@ class Run:
             return False
         return (spec_hash if spec_hash is not None else self.spec_hash()) == inherited
 
+    def plan_inherited(self, spec_hash=None) -> bool:
+        """True while this follow-up skips the plan gates on the strength of its parent's: its spec is
+        still the inherited one, the human has not sent it back, and its diff never broke a limit.
+        next() and the board both decide with this, so they cannot drift."""
+        if spec_hash is None:
+            spec_hash = self.spec_hash()
+        return (self.inherits_spec(spec_hash) and not self.open_feedback("plan", spec_hash)
+                and not self.meta.get("plan_required"))
+
     def set_lane(self, lane: str, reasons: list[str]) -> bool:
         """Move the run to another lane, recorded as a `rerouted` event. False when it is already there."""
         if lane not in LANES:
@@ -701,15 +710,40 @@ class Run:
             self.event("rerouted", f"{old} -> {lane}: " + "; ".join(reasons))
         return True
 
+    def require_plan(self, reasons: list[str]) -> bool:
+        """Send a follow-up through the plan gates, recorded as `plan_required` in run.json and one
+        `plan_required` event. Never cleared. False when the run is already marked."""
+        if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) for r in reasons):
+            raise FactoryError("sending a follow-up through the plan gates needs a non-empty list of reasons")
+        with self.locked():
+            self.meta = read_json(self.dir / "run.json")
+            if self.meta.get("plan_required"):
+                return False
+            self.update(plan_required=reasons)
+            self.event("plan_required", "; ".join(reasons))
+        return True
+
     def reroute(self) -> list[str]:
         """Move a quick run whose current diff breaks a quick-lane limit, or needs a reviewer other
-        than code, to the full lane. Returns the reasons, or [] when nothing moved. Decided from git
-        and config alone, on the current head, so it runs again on every new commit."""
+        than code, to the full lane; or send a follow-up whose diff breaks a quick-lane limit through
+        the plan gates. Returns the reasons, or [] when nothing changed. Decided from git and config
+        alone, on the current head, so it runs again on every new commit."""
         pr = self.data("pr.json") or {}
         if self.meta.get("cancelled") or pr.get("merged"):
             return []
-        if self.lane != "quick" or not self.wt.exists() or self.head() == self.meta["base_sha"]:
+        quick = self.lane == "quick"
+        # A follow-up is checked until it is marked, and only while it still skips the plan gates on
+        # its parent's spec. Cheap checks first, so a plain full run never runs git here.
+        follow_up = (not quick and bool(self.follow_up) and not self.meta.get("plan_required")
+                     and self.inherits_spec())
+        if not (quick or follow_up) or not self.wt.exists() or self.head() == self.meta["base_sha"]:
             return []
+        if follow_up:
+            # The quick lane's size limits only: security and jvm reviews come from ordinary triage.
+            reasons = self.quick_lane()["reasons"]
+            if reasons:
+                self.require_plan(reasons)
+            return reasons
         triage = self.triage()
         reasons = self.quick_lane()["reasons"] + triage["security_reasons"] + triage["jvm_reasons"]
         if reasons:
@@ -718,8 +752,12 @@ class Run:
 
     def _refuse_if_rerouted(self):
         reasons = self.reroute()
-        if reasons:
+        if reasons and not self.follow_up:
             raise FactoryError(f"run moved to the full lane: {'; '.join(reasons)}; run `factory next {self.id}`")
+        marked = self.meta.get("plan_required")
+        if self.follow_up and marked and self.inherits_spec():
+            raise FactoryError(f"this follow-up is over the quick-lane limits, so it goes through the plan gates "
+                               f"first: {'; '.join(marked)}; run `factory next {self.id}`")
 
     def locked(self):
         return self.store.lock(f"run-{self.id}")
@@ -835,6 +873,11 @@ class Run:
             missing = [name for name, pat in SPEC_SECTIONS.items() if not any(re.search(pat, h) for h in have)]
             if missing:
                 raise FactoryError("spec.md is missing these sections (as headings): " + ", ".join(missing))
+            meta_now = read_json(self.dir / "run.json")
+            # The same formula as spec_hash(): a marked follow-up must fold its request into the spec.
+            if (meta_now.get("plan_required")
+                    and sha(body + "\0" + json.dumps(plan, sort_keys=True)) == meta_now.get("inherited_spec")):
+                raise FactoryError("fold the follow-up request into the spec: this is the parent's spec unchanged")
             rev = len(list(self.art.glob("spec.v*.md"))) + 1
             write_text(self.art / "spec.md", body)
             write_text(self.art / f"spec.v{rev}.md", body)
@@ -1133,11 +1176,15 @@ class Run:
         # 1. discovery and the second round of user input, and 2. spec and plan review. The quick
         # lane skips both: its intake is the spec, and a diff over its limits reroutes it to full.
         # A follow-up skips both while its spec is the one it inherited, already approved and built
-        # in the parent run, unless the human sent that spec back with plan feedback.
+        # in the parent run, unless the human sent that spec back with plan feedback or its diff
+        # broke a quick-lane limit (plan_required, set by reroute()).
         quick = self.lane == "quick"
         spec_hash = self.spec_hash()
         inherited = self.inherits_spec(spec_hash)
-        skip_plan = quick or (inherited and not self.open_feedback("plan", spec_hash))
+        skip_plan = quick or self.plan_inherited(spec_hash)
+        marked = self.meta.get("plan_required")
+        # Agent steps of a follow-up name its parent; other runs' steps are unchanged.
+        fu = {"follow_up": self.follow_up} if self.follow_up else {}
         if not skip_plan:
             if self.text("discovery.md") is None:
                 return agent("discovery", "factory:analyst")
@@ -1148,15 +1195,20 @@ class Run:
 
             # 2. spec and independent plan review
             if spec_hash is None:
-                return agent("spec", "factory:planner")
+                return agent("spec", "factory:planner", **fu)
             reviews = self.data("plan-reviews.json", [])
             mine = [v for v in reviews if v["spec_hash"] == spec_hash]
             human_notes = self.open_feedback("plan", spec_hash)
             approved_by_human = bool(self.approvals(("awaiting_plan_approval", "plan_stuck"), spec_hash))
             if human_notes:
-                return agent("spec", "factory:planner", revise=True, human_feedback=human_notes)
+                return agent("spec", "factory:planner", revise=True, human_feedback=human_notes, **fu,
+                             **({"plan_required": marked} if inherited and marked else {}))
+            if inherited:
+                # Only a marked follow-up gets here with its parent's spec: fold the request in first,
+                # so plan review sees the change this run makes.
+                return agent("spec", "factory:planner", revise=True, **fu, plan_required=marked)
             if not mine:
-                return agent("plan_review", "factory:plan-reviewer", spec_hash=spec_hash[:8])
+                return agent("plan_review", "factory:plan-reviewer", spec_hash=spec_hash[:8], **fu)
             if mine[-1]["verdict"] != "approve" and not approved_by_human:
                 rounds = len({v["spec_hash"] for v in reviews if v["verdict"] != "approve"})
                 granted = len(self.approvals("plan_stuck"))
@@ -1164,7 +1216,7 @@ class Run:
                     return gate("plan_stuck", spec_hash, f"plan rejected {rounds} times; read the findings, "
                                 "then approve to override the reviewer, or give feedback",
                                 findings=mine[-1]["findings"])
-                return agent("spec", "factory:planner", revise=True, findings=mine[-1]["findings"])
+                return agent("spec", "factory:planner", revise=True, findings=mine[-1]["findings"], **fu)
             if cfg["require_plan_approval"] and not approved_by_human:
                 return gate("awaiting_plan_approval", spec_hash, "plan passed agent review; waiting for you",
                             acceptance_criteria=self.acceptance())
@@ -1229,7 +1281,7 @@ class Run:
             return step("verify", "command", command=f"factory verify {self.id}")
         if missing:
             return agents("review", [f"factory:{r}-reviewer" for r in missing], sha=head[:12], triage=triage,
-                          acceptance_criteria=self.acceptance())
+                          acceptance_criteria=self.acceptance(), **fu)
         return step("pr", "command", command=f"factory pr {self.id}", sha=head[:12])
 
     @staticmethod
