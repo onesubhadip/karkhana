@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -911,6 +912,33 @@ class Board(Base):
         long = [t for t in texts if "yyyy" in t]
         self.assertEqual(1, len(long), texts)
         self.assertLessEqual(len(long[0]), 230)
+
+    def test_board_ui_shows_route_and_keeps_epic_swimlanes(self):
+        js = (ROOT / "lib" / "web" / "app.js").read_text()
+        css = (ROOT / "lib" / "web" / "app.css").read_text()
+
+        def block(start, end):
+            i = js.index(start)
+            j = js.find(end, i + len(start))
+            return js[i:j if j >= 0 else len(js)]
+
+        for name in ("Card", "Runs", "Drawer"):
+            body = block(f"function {name}(", "\nfunction ")
+            self.assertIn("RouteChip", body, name)
+            if name != "Card":
+                self.assertIn("ParentChip", body, name)
+        self.assertIn("inherited:", block("const GATE = {", "};"))
+        self.assertIn("inherited:", block("const PATHS = {", "};"))
+        clear = next(line for line in block("function Track(", "\nfunction ").splitlines() if "clear = clear &&" in line)
+        self.assertIn('"inherited"', clear)
+        for kept in ("lanes.map((lane) =>", 'class="lane"', 'group === "epic"'):
+            self.assertIn(kept, js)
+        for kept in (".lane {", ".lane h3 {", ".chip.route", ".mark.inherited"):
+            self.assertIn(kept, css)
+        node = shutil.which("node")
+        if node:
+            p = subprocess.run([node, "--check", str(ROOT / "lib" / "web" / "app.js")], capture_output=True, text=True)
+            self.assertEqual(0, p.returncode, p.stderr)
 
 
 def assistant(mid, inp, out, read=0, write=0, text="ok"):
