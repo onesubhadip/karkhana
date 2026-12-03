@@ -1304,6 +1304,117 @@ class Routing(Base):
         self.assertEqual((first, "full"), (r.follow_up, r.lane))
         self.assertEqual("quick", store.create_run("q", "please add a thing", fetch=False, lane="quick").lane)
 
+    def quick(self, run):
+        return self.store().run(run).quick_lane()
+
+    def lines(self, n):
+        return "".join(f"line {i}\n" for i in range(n))
+
+    def main_commit(self, path, body):
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(body)
+        sh(["git", "add", "-A"], self.repo)
+        sh(["git", "commit", "-qm", path], self.repo)
+
+    def test_parse_numstat(self):
+        out = "3\t1\tsrc/A.java\0-\t-\tlogo.bin\0" "0\t2\tweird\tname .txt\0"
+        self.assertEqual([(3, 1, "src/A.java"), (None, None, "logo.bin"), (0, 2, "weird\tname .txt")],
+                         fl.parse_numstat(out))
+        self.assertEqual([], fl.parse_numstat(""))
+
+    def test_quick_lane_eligible_small_change(self):
+        run, wt = self.new()
+        self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 0, "max_changed_lines": 60},
+                         self.quick(run))
+        self.commit(wt, "src/B.java", "class B {\n  int x;\n}\n")
+        self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 3, "max_changed_lines": 60},
+                         self.quick(run))
+
+    def test_quick_lane_too_many_lines(self):
+        self.configure(routing={"quick_lane": {"max_changed_lines": 5}})
+        run, wt = self.new("too big")
+        self.commit(wt, "src/B.java", self.lines(6))
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual((6, 5), (q["changed_lines"], q["max_changed_lines"]))
+        self.assertEqual(1, len(q["reasons"]), q)
+        self.assertIn("6 changed lines", q["reasons"][0])
+        self.assertIn("limit of 5", q["reasons"][0])
+        run, wt = self.new("just fits")
+        self.commit(wt, "src/B.java", self.lines(5))
+        q = self.quick(run)
+        self.assertEqual((True, [], 5), (q["eligible"], q["reasons"], q["changed_lines"]))
+
+    def test_quick_lane_risk_path(self):
+        run, wt = self.new()
+        self.commit(wt, ".github/workflows/ci.yml", "on: push\n")
+        self.commit(wt, "services/api/auth/Login.java", "class Login {}\n")
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual(sorted(["risk path changed: .github/workflows/ci.yml",
+                                 "risk path changed: services/api/auth/Login.java"]), sorted(q["reasons"]))
+
+    def test_quick_lane_new_dependency(self):
+        run, wt = self.new("nested dependency")
+        self.commit(wt, "web/package.json", '{"dependencies": {"left-pad": "1.0.0"}}\n')
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual(["new dependency: lines added to web/package.json"], q["reasons"])
+        self.main_commit("requirements.txt", self.lines(4))
+        run, wt = self.new("drop dependency")
+        sh(["git", "rm", "-q", "requirements.txt"], wt)
+        sh(["git", "commit", "-qm", "drop"], wt)
+        q = self.quick(run)
+        self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 4, "max_changed_lines": 60}, q)
+
+    def test_quick_lane_reports_each_limit_separately(self):
+        self.configure(routing={"quick_lane": {"max_changed_lines": 2}})
+        run, wt = self.new()
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        self.commit(wt, "go.mod", "module x\n\nrequire y v1.0.0\n")
+        q = self.quick(run)
+        self.assertFalse(q["eligible"])
+        self.assertEqual(3, len(q["reasons"]), q)
+        self.assertEqual(1, sum("4 changed lines, over the limit of 2" in r for r in q["reasons"]), q)
+        self.assertIn("risk path changed: hooks/x.sh", q["reasons"])
+        self.assertIn("new dependency: lines added to go.mod", q["reasons"])
+
+    def test_quick_lane_rename_and_binary(self):
+        self.main_commit("hooks/a.sh", "echo a\n")
+        run, wt = self.new()
+        sh(["git", "mv", "hooks/a.sh", "src/a.sh"], wt)
+        sh(["git", "commit", "-qm", "move"], wt)
+        q = self.quick(run)
+        self.assertEqual(["risk path changed: hooks/a.sh"], q["reasons"])
+        before = q["changed_lines"]
+        (wt / "src" / "logo.bin").write_bytes(b"\x89PNG\x00\x00\x01\xff" * 64)
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-qm", "logo"], wt)
+        q = self.quick(run)
+        self.assertEqual(before, q["changed_lines"])
+        self.assertEqual(["risk path changed: hooks/a.sh"], q["reasons"])
+
+    def test_quick_lane_binary_dependency_file_counts_as_new(self):
+        run, wt = self.new()
+        (wt / "go.sum").write_bytes(b"\x00\x01binary")
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-qm", "bin"], wt)
+        q = self.quick(run)
+        self.assertEqual((0, ["new dependency: lines added to go.sum"]), (q["changed_lines"], q["reasons"]))
+
+    def test_quick_lane_ignores_plan_and_reports(self):
+        planned, wt = self.to_build("planned")
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        bare, bare_wt = self.new("unplanned")
+        self.commit(bare_wt, "hooks/x.sh", "echo hi\n")
+        self.assertEqual(self.quick(bare), self.quick(planned))
+        self.report(planned, wt)
+        art = self.repo / ".git" / "factory" / "runs" / planned / "artifacts"
+        fl.write_json(art / "plan.json", {**PLAN, "touched_paths": ["hooks/"], "needs_jvm_review": True})
+        q = self.quick(planned)
+        self.assertEqual(self.quick(bare), q)
+        self.assertEqual(["risk path changed: hooks/x.sh"], q["reasons"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

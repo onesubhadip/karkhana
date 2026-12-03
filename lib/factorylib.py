@@ -774,6 +774,31 @@ class Run:
         required = ["code", "security"] + (["jvm"] if reasons else [])
         return {"required": required, "jvm_reasons": reasons[:6], "files": files, "outside_plan": drift}
 
+    def quick_lane(self) -> dict:
+        """Whether the change qualifies for the quick lane, decided from `git diff base_sha..HEAD` alone.
+
+        One reason per broken limit: too many changed lines, each changed risk path, and each
+        dependency file with added lines. A rename counts as delete plus add, so a file moved out
+        of a risk path still matches its old path. Binary files count 0 lines but are still matched.
+        """
+        cfg = self.store.config()["routing"]["quick_lane"]
+        limit = cfg["max_changed_lines"]
+        out = git(["diff", "--numstat", "-z", "--no-renames", f"{self.meta['base_sha']}..HEAD"], self.wt)
+        rows = parse_numstat(out)
+        changed = sum((added or 0) + (removed or 0) for added, removed, _ in rows)
+        reasons = []
+        if changed > limit:
+            reasons.append(f"{changed} changed lines, over the limit of {limit}")
+        for _, _, f in rows:
+            if any(path_matches(f, p) for p in cfg["risk_paths"]):
+                reasons.append(f"risk path changed: {f}")
+        for added, _, f in rows:
+            name = f.rsplit("/", 1)[-1]
+            if (added is None or added > 0) and any(fnmatch.fnmatch(name, g) or path_matches(f, g)
+                                                    for g in cfg["dependency_files"]):
+                reasons.append(f"new dependency: lines added to {f}")
+        return {"eligible": not reasons, "reasons": reasons, "changed_lines": changed, "max_changed_lines": limit}
+
     # verification ----------------------------------------------------------
     def verification(self, head: str):
         return read_json(self.art / "verify" / f"{head[:12]}.json")
@@ -1262,6 +1287,18 @@ def run_shell(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
 def path_matches(path: str, pattern: str) -> bool:
     pattern = pattern.rstrip("/")
     return path == pattern or path.startswith(pattern + "/") or fnmatch.fnmatch(path, pattern)
+
+
+def parse_numstat(out: str) -> list[tuple[int | None, int | None, str]]:
+    """Records of `git diff --numstat -z --no-renames`: (added, removed, path); None for a binary file."""
+    rows = []
+    for record in out.split("\0"):
+        parts = record.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added, removed, path = parts
+        rows.append((None if added == "-" else int(added), None if removed == "-" else int(removed), path))
+    return rows
 
 
 def paths_overlap(a: list[str], b: list[str]) -> bool:
