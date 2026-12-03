@@ -337,6 +337,8 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
 
     triage = s["triage"] if built else None
     head = s["next"].get("gate_key") if stage == "disputed" else None
+    not_needed = {"jvm": "Not needed: no performance signals in the diff",
+                  "security": "Not needed: no security signals in the diff"}
     for key, label in (("code", "Code"), ("security", "Security"), ("jvm", "JVM")):
         v = s["reviews"].get(key) if built else None
         if v and v["verdict"] != "approve" and head is None and run.approvals("disputed", v["sha"]):
@@ -346,7 +348,7 @@ def gates(run: fl.Run, s: dict) -> list[dict]:
         elif f"{key}-reviewer" in active:
             gate(key, label, "agent", "running")
         elif triage and key not in triage["required"]:
-            gate(key, label, "agent", "skipped", note="Not needed: no performance signals in the diff")
+            gate(key, label, "agent", "skipped", note=not_needed.get(key, "Not needed"))
         else:
             gate(key, label, "agent", "pending")
 

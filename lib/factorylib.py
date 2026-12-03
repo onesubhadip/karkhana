@@ -1122,6 +1122,9 @@ class Run:
             verdict = f"{v['verdict']}, overridden by a human" if overridden else v["verdict"]
             lines.append(f"- {name} review: **{verdict}**. {v['summary']}")
             lines += [f"  - {f['severity']}: {f['title']} ({f.get('file', '')})" for f in minor]
+        if "security" not in triage["required"] and "security" not in self.reviews_at(head):
+            lines.append("- security review: skipped, no security signals in the diff (no security paths changed, "
+                         "no added lines match subprocess, file or network I/O, hook or input-parsing signals)")
         if "jvm" not in triage["required"]:
             lines.append("- jvm review: skipped, no performance signals in the diff")
         if triage["outside_plan"]:

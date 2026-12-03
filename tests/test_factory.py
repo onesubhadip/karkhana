@@ -159,6 +159,7 @@ class Pipeline(Base):
         body = self.f("show", run, "pr-body").stdout
         for evidence in ("it works", "security review: **approve**", "Human approval", "jvm review: skipped"):
             self.assertIn(evidence, body)
+        self.assertNotIn("security review: skipped", body)
         self.human(gate["approval_command"])
         self.assertEqual("done", self.nxt(run)["stage"])
 
@@ -1523,6 +1524,26 @@ class Routing(Base):
                 self.assertEqual(required, t["required"], t)
                 self.assertEqual("security" in required, bool(t["security_reasons"]), t)
                 self.assertEqual("jvm" in required, bool(t["jvm_reasons"]), t)
+
+    def test_pr_body_and_board_explain_skipped_security(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        c = board.describe(self.store().run(run))
+        g = {x["key"]: (x["state"], x["note"]) for x in c["gates"]}
+        self.assertEqual(("skipped", "Not needed: no security signals in the diff"), g["security"])
+        self.assertEqual(("skipped", "Not needed: no performance signals in the diff"), g["jvm"])
+        self.assertEqual("pending", g["code"][0])
+        self.assertEqual(["factory:code-reviewer"], self.nxt(run)["agents"])
+        self.review_all(run)
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.f("pr", run)
+        body = self.f("show", run, "pr-body").stdout.splitlines()
+        self.assertIn("- security review: skipped, no security signals in the diff (no security paths changed, "
+                      "no added lines match subprocess, file or network I/O, hook or input-parsing signals)", body)
+        self.assertIn("- jvm review: skipped, no performance signals in the diff", body)
+        self.assertFalse(any("security review: **" in line for line in body), body)
 
     def test_summary_exposes_lane_and_quick_lane(self):
         run, wt = self.new()
