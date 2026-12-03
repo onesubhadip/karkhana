@@ -21,11 +21,11 @@ you: /factory:run "..."                                   orchestrator = your se
         |                                             |
    factory verify (your real build, run by code)  ----+   max 3 rounds, then you
         |                                             |
-   code + security + jvm* reviewers, in parallel  ----+   builder may dispute: you decide
+   code + security* + jvm* reviewers, in parallel ----+   builder may dispute: you decide
         |
    factory pr  ->  draft PR, ticket In Review  ->  HUMANS review and merge  ->  ticket Done
 
-   * jvm review only when the diff or the plan calls for it
+   * security and jvm reviews only when the diff calls for them (jvm also when the plan does)
 ```
 
 ### The decisions that matter
@@ -163,8 +163,8 @@ See `examples/factory.java.json`. The file is validated on every use and `factor
 | `routing.quick_lane.max_changed_lines` | Most lines (added plus removed, from `git diff base..HEAD`) a change may have and still be small enough for the quick lane (60). Exactly the limit is allowed; binary files count 0. `factory triage` reports this check under `quick_lane`, but the pipeline does not act on it yet. |
 | `routing.quick_lane.risk_paths` | Paths that keep a change out of the quick lane, such as CI, hooks, the factory config, auth and migrations. A pattern matches an exact path, a directory when it ends in `/`, or a glob over the full path where `*` crosses `/`. A file renamed out of a risk path still counts. Reported by `factory triage`, not yet acted on. |
 | `routing.quick_lane.dependency_files` | Build and lock files, such as `package.json`, `requirements*.txt`, `pom.xml` and `go.mod`. Any added line in one counts as a new dependency. A pattern matches the file name in any directory (`package.json` matches `web/package.json`) or the full path. Reported by `factory triage`, not yet acted on. |
-| `routing.security_review.path_globs` | Reserved for routing; validated but not used yet. Paths that will call for the security reviewer. |
-| `routing.security_review.content_signals` | Reserved for routing; validated but not used yet. Regular expressions for added lines (subprocess, file and network I/O, hooks, input parsing). Each must compile. |
+| `routing.security_review.path_globs` | Paths that call for the security reviewer, such as hooks, `.claude/`, CI and auth. A pattern matches an exact path, a directory when it ends in `/`, or a glob over the full path where `*` crosses `/`. A file renamed out of one of these paths still counts. The reason shows in `factory triage` under `security_reasons`. |
+| `routing.security_review.content_signals` | Regular expressions (subprocess, file and network I/O, hooks, input parsing) that call for the security reviewer when any added line matches. Only added lines are scanned, so deleting risky code does not call for it. Each must compile. With no matching path or added line, only the code reviewer runs, and the PR body says the security review was skipped. |
 | `pr.provider` | `github` (uses `gh`), `command` (any host: your script gets `{branch} {base} {title} {body_file}` and prints the PR URL), `manual`, or `none` for a local trial. |
 | `pr.status_command` | Asks your PR host whether the PR is merged, e.g. `["./scripts/pr-state.sh", "{branch}"]` (`{branch}` is the only placeholder). Used both by the approval at the final gate and by `factory sync`. It prints either gh's JSON, `{"state": "MERGED", "mergedAt": "2026-12-01T10:00:00Z"}` (the whole output or its last line), or a last line `STATE [TIMESTAMP]`, such as `MERGED 2026-12-01T10:00:00Z`. A bare `MERGED` or `OPEN` still works. Earlier lines are ignored. Timestamps need a zone (`Z` or `+05:30`) and are stored in UTC. Without a usable time, the time the factory saw the merge is stored and the `merged` event says so. With `pr.provider` `github` and no status command, the factory asks `gh pr view <branch> --json state,mergedAt`. **With a host**, the final approval is refused until it reports `MERGED`, and pr.json records the host's merge time. **Without one** (`none`, `manual`, or `command` with no status command), your approval is the record of the merge. If the host is slow to answer, approve with `factory approve` in a terminal or run `factory sync`, since `/factory:approve` has a 30s limit. |
 | `tracker` | See [Jira](#jira). |

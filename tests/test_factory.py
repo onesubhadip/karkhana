@@ -144,7 +144,7 @@ class Pipeline(Base):
         self.assertEqual("awaiting_plan_approval", gate["stage"])
         self.assertIn("block", self.human(f"/factory:approve {run} 00000000"))
         self.human(gate["approval_command"])
-        self.commit(wt, "src/B.java", "class B {}\n")
+        self.commit(wt, "src/b.py", "import subprocess\n")
         self.assertEqual("build", self.nxt(run)["stage"], "commits without a report are not a finished build")
         self.report(run, wt)
         self.assertEqual("verify", self.nxt(run)["stage"])
@@ -159,6 +159,7 @@ class Pipeline(Base):
         body = self.f("show", run, "pr-body").stdout
         for evidence in ("it works", "security review: **approve**", "Human approval", "jvm review: skipped"):
             self.assertIn(evidence, body)
+        self.assertNotIn("security review: skipped", body)
         self.human(gate["approval_command"])
         self.assertEqual("done", self.nxt(run)["stage"])
 
@@ -173,7 +174,7 @@ class Pipeline(Base):
         self.configure(max_fix_rounds=2)
         run, wt = self.to_build()
         for i in range(2):
-            self.commit(wt, f"src/C{i}.java", "class C {}\n")
+            self.commit(wt, f"src/c{i}.py", "import subprocess\n")
             self.report(run, wt)
             self.f("verify", run)
             self.review_all(run, {"security": BAD})
@@ -364,7 +365,7 @@ class Contracts(Base):
 class Escalation(Base):
     def build_and_reject(self):
         run, wt = self.to_build()
-        self.commit(wt, "src/B.java", "class B {}\n")
+        self.commit(wt, "src/b.py", "import subprocess\n")
         self.report(run, wt)
         self.f("verify", run)
         self.review_all(run, {"security": BAD})
@@ -832,7 +833,7 @@ class Board(Base):
 
     def test_rejected_review_moves_card_back_and_counts_it(self):
         run, wt = self.to_build()
-        self.commit(wt, "src/B.java", "class B {}\n")
+        self.commit(wt, "src/b.py", "import subprocess\n")
         self.report(run, wt)
         self.f("verify", run)
         self.review_all(run, {"security": BAD})
@@ -1322,6 +1323,32 @@ class Routing(Base):
                          fl.parse_numstat(out))
         self.assertEqual([], fl.parse_numstat(""))
 
+    def test_added_lines_parses_hunks(self):
+        diff = ("diff --git a/x b/x\n"
+                "index 1111111..2222222 100644\n"
+                "--- a/x\n"
+                "+++ b/x\n"
+                "@@ -1 +1,2 @@\n"
+                "-open(x)\n"
+                "+kept = 1\n"
+                "++ subprocess\n"
+                "+++ os.system(cmd)\n"
+                "diff --git a/y b/y\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/y\n"
+                "@@ -0,0 +1 @@\n"
+                "+second file\n")
+        self.assertEqual("kept = 1\n+ subprocess\n++ os.system(cmd)\nsecond file", fl.added_lines(diff))
+        self.assertEqual("", fl.added_lines(""))
+        # Only "\n" ends a diff line: a lone CR, form feed or Unicode line break stays inside it.
+        odd = ("diff --git a/z b/z\n"
+               "@@ -0,0 +1,2 @@\n"
+               "+x = 1\rimport subprocess\rsubprocess.run(c)\r\n"
+               "+import os;\x0cos.system(c)\x0b\x1c\x85  tail\n")
+        self.assertEqual("x = 1\rimport subprocess\rsubprocess.run(c)\r\n"
+                         "import os;\x0cos.system(c)\x0b\x1c\x85  tail", fl.added_lines(odd))
+
     def test_quick_lane_eligible_small_change(self):
         run, wt = self.new()
         self.assertEqual({"eligible": True, "reasons": [], "changed_lines": 0, "max_changed_lines": 60},
@@ -1419,7 +1446,7 @@ class Routing(Base):
         run, wt = self.new()
         self.commit(wt, "src/B.java", "class B {}\n")
         t = json.loads(self.f("triage", run).stdout)
-        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan", "quick_lane"}, set(t))
+        self.assertEqual({"required", "jvm_reasons", "security_reasons", "files", "outside_plan", "quick_lane"}, set(t))
         self.assertEqual((True, []), (t["quick_lane"]["eligible"], t["quick_lane"]["reasons"]))
         self.assertEqual(["src/B.java"], t["files"])
 
@@ -1436,7 +1463,137 @@ class Routing(Base):
             self.assertNotIn('"lane"', text)
             self.assertNotIn('\\"lane\\"', text)
             self.assertNotIn("follow_up", text)
-        self.assertEqual({"required", "jvm_reasons", "files", "outside_plan"}, set(n["triage"]))
+        self.assertEqual({"required", "jvm_reasons", "security_reasons", "files", "outside_plan"}, set(n["triage"]))
+
+    def triage(self, run):
+        return json.loads(self.f("triage", run).stdout)
+
+    def test_security_skipped_without_signals(self):
+        run, wt = self.new()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
+
+    def test_security_required_by_content_signals(self):
+        for body in ("import subprocess", 'open("x")', "urllib.request.urlopen(u)", "PreToolUse", "json.loads(s)"):
+            with self.subTest(body=body):
+                run, wt = self.new(f"signal {body}")
+                self.commit(wt, "src/b.py", body + "\n")
+                t = self.triage(run)
+                self.assertIn("security", t["required"], t)
+                self.assertTrue(any(r.startswith("added lines match security signals: ")
+                                    for r in t["security_reasons"]), t)
+
+    def test_security_required_by_path(self):
+        run, wt = self.new("default path")
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"])
+        self.assertEqual(["security path changed: hooks/x.sh"], t["security_reasons"])
+        self.main_commit("auth/t.txt", "x\n")
+        run, wt = self.new("renamed out")
+        sh(["git", "mv", "auth/t.txt", "src/t.txt"], wt)
+        sh(["git", "commit", "-qm", "move"], wt)
+        t = self.triage(run)
+        self.assertIn("security", t["required"], t)
+        self.assertIn("security path changed: auth/t.txt", t["security_reasons"])
+        self.configure(routing={"security_review": {"path_globs": ["payments/"]}})
+        run, wt = self.new("override")
+        self.commit(wt, "payments/p.txt", "x\n")
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"])
+        self.assertEqual(["security path changed: payments/p.txt"], t["security_reasons"])
+        run, wt = self.new("override skips default path")
+        self.commit(wt, "hooks/x.sh", "echo hi\n")
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
+
+    def test_security_path_match_ignores_case(self):
+        run, wt = self.new("case")
+        self.commit(wt, ".CLAUDE/settings.json", "{}\n")
+        t = self.triage(run)
+        self.assertEqual(["code", "security"], t["required"], t)
+        self.assertEqual(["security path changed: .CLAUDE/settings.json"], t["security_reasons"])
+
+    def test_security_content_cannot_be_hidden(self):
+        """Line breaks git does not split on, binary attributes and textconv drivers do not hide added lines."""
+        sh(["git", "config", "diff.hide.textconv", "sed -e d"], self.repo)
+        cases = [
+            ("lone CR", [("src/b.py", b'x = 1\rimport subprocess\rsubprocess.run(["echo", "hi"])\r')]),
+            ("form feed", [("src/b.py", b'import os;\x0cos.system("echo ff")\n')]),
+            ("-diff attribute", [(".gitattributes", b"* -diff\n"), ("src/b.py", b"import subprocess\n")]),
+            ("binary attribute", [(".gitattributes", b"*.py binary\n"), ("src/b.py", b"import subprocess\n")]),
+            ("textconv driver", [(".gitattributes", b"*.py diff=hide\n"), ("src/b.py", b"import subprocess\n")]),
+        ]
+        for name, files in cases:
+            with self.subTest(name):
+                run, wt = self.new(name)
+                for path, body in files:
+                    (wt / path).parent.mkdir(parents=True, exist_ok=True)
+                    (wt / path).write_bytes(body)
+                sh(["git", "add", "-A"], wt)
+                sh(["git", "commit", "-qm", name], wt)
+                t = self.triage(run)
+                self.assertEqual(["code", "security"], t["required"], t)
+                self.assertTrue(t["security_reasons"][0].startswith("added lines match security signals: "), t)
+
+    def test_security_ignores_deleted_lines(self):
+        self.main_commit("src/old.py", "import subprocess\n")
+        run, wt = self.new()
+        sh(["git", "rm", "-q", "src/old.py"], wt)
+        sh(["git", "commit", "-qm", "drop"], wt)
+        t = self.triage(run)
+        self.assertEqual((["code"], []), (t["required"], t["security_reasons"]))
+
+    def test_security_and_jvm_are_independent(self):
+        safe = ("src/B.java", "class B {}\n")
+        risky = ("src/b.py", "import subprocess\n")
+        hot = ("src/Hot.java", "class Hot { synchronized void onTick() {} }\n")
+        cases = [("neither", [safe], ["code"]), ("security only", [risky], ["code", "security"]),
+                 ("jvm only", [hot], ["code", "jvm"]), ("both", [risky, hot], ["code", "security", "jvm"])]
+        for name, files, required in cases:
+            with self.subTest(name):
+                run, wt = self.new(name)
+                for path, body in files:
+                    self.commit(wt, path, body)
+                t = self.triage(run)
+                self.assertEqual(required, t["required"], t)
+                self.assertEqual("security" in required, bool(t["security_reasons"]), t)
+                self.assertEqual("jvm" in required, bool(t["jvm_reasons"]), t)
+
+    def test_pr_body_and_board_explain_skipped_security(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        c = board.describe(self.store().run(run))
+        g = {x["key"]: (x["state"], x["note"]) for x in c["gates"]}
+        self.assertEqual(("skipped", "Not needed: no security signals in the diff"), g["security"])
+        self.assertEqual(("skipped", "Not needed: no performance signals in the diff"), g["jvm"])
+        self.assertEqual("pending", g["code"][0])
+        self.assertEqual(["factory:code-reviewer"], self.nxt(run)["agents"])
+        self.review_all(run)
+        self.assertEqual("pr", self.nxt(run)["stage"])
+        self.f("pr", run)
+        body = self.f("show", run, "pr-body").stdout.splitlines()
+        self.assertIn("- security review: skipped, no security signals in the diff (no security paths changed, "
+                      "no added lines match subprocess, file or network I/O, hook or input-parsing signals)", body)
+        self.assertIn("- jvm review: skipped, no performance signals in the diff", body)
+        self.assertFalse(any("security review: **" in line for line in body), body)
+
+    def test_pr_body_shows_unrequired_security_review_instead_of_skipped(self):
+        run, wt = self.to_build()
+        self.commit(wt, "src/B.java", "class B {}\n")
+        self.report(run, wt)
+        self.f("verify", run)
+        n = self.nxt(run)
+        self.assertEqual(["factory:code-reviewer"], n["agents"])
+        self.f("review", run, "security", n["sha"], stdin=json.dumps(verdict_for("security", OK)))
+        self.review_all(run)
+        self.f("pr", run)
+        body = self.f("show", run, "pr-body").stdout
+        self.assertIn("security review: **approve**", body)
+        self.assertNotIn("security review: skipped", body)
 
     def test_summary_exposes_lane_and_quick_lane(self):
         run, wt = self.new()

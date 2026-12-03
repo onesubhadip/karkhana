@@ -86,7 +86,8 @@ DEFAULT_CONFIG = {
                 "*.csproj", "packages.lock.json",
             ],
         },
-        # Reserved for routing; defined and validated, not used yet.
+        # Triage uses these to decide the security reviewer: a changed path matching path_globs, or an
+        # added line matching content_signals, calls for it.
         "security_review": {
             "path_globs": ["hooks/", "lib/hooks.py", ".claude/", ".github/", "auth/", "*/auth/*",
                            "*/security/*", "*/crypto/*"],
@@ -174,14 +175,19 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def git(args, cwd=None, check=True) -> str:
+def git(args, cwd=None, check=True, raw=False) -> str:
+    """Stdout of git, stripped. With `raw` it is exactly what git wrote, decoded as UTF-8 but with
+    no universal-newline translation (a lone CR stays a CR) and no strip."""
     # Optional locks off: the dashboard polls `git status` while agents are committing.
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace",
+    text = {} if raw else {"text": True, "encoding": "utf-8", "errors": "replace"}
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, **text,
                        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    out, err = p.stdout, p.stderr
+    if raw:
+        out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
     if check and p.returncode != 0:
-        raise FactoryError(f"git {' '.join(args)} failed: {p.stderr.strip()}")
-    return p.stdout.strip()
+        raise FactoryError(f"git {' '.join(args)} failed: {err.strip()}")
+    return out if raw else out.strip()
 
 
 def repo_paths(cwd=None):
@@ -771,8 +777,26 @@ class Run:
             reasons.append("added lines match performance signals: " + ", ".join(hits[:4]))
         planned = self.data("plan.json", {}).get("touched_paths", [])
         drift = [f for f in files if not any(path_matches(f, p) for p in planned)]
-        required = ["code", "security"] + (["jvm"] if reasons else [])
-        return {"required": required, "jvm_reasons": reasons[:6], "files": files, "outside_plan": drift}
+        # Security: decided from the diff alone. Renames count as delete plus add, so a file moved
+        # out of a security path still matches its old path; only added lines are scanned.
+        sec_cfg, span = self.store.config()["routing"]["security_review"], f"{self.meta['base_sha']}..HEAD"
+        security = []
+        # --text and --no-textconv: a binary or -diff attribute (even one the change adds in
+        # .gitattributes) or a textconv driver cannot hide content. raw: a lone CR is not a line break.
+        sec_added = added_lines(git(["diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--text",
+                                     "--no-textconv", span], self.wt, raw=True))
+        sec_hits = [p for p in sec_cfg["content_signals"] if re.search(p, sec_added)]
+        if sec_hits:
+            security.append("added lines match security signals: " + ", ".join(sec_hits[:4]))
+        sec_paths = [p for p in git(["diff", "--name-only", "-z", "--no-renames", span], self.wt, raw=True).split("\0")
+                     if p]
+        for f in sec_paths:
+            # Case-insensitive, as on macOS and Windows checkouts: .CLAUDE/ is written into .claude/.
+            if any(path_matches(f.lower(), g.lower()) for g in sec_cfg["path_globs"]):
+                security.append(f"security path changed: {f}")
+        required = ["code"] + (["security"] if security else []) + (["jvm"] if reasons else [])
+        return {"required": required, "jvm_reasons": reasons[:6], "security_reasons": security[:6],
+                "files": files, "outside_plan": drift}
 
     def quick_lane(self) -> dict:
         """Whether the change qualifies for the quick lane, decided from `git diff base_sha..HEAD` alone.
@@ -1108,6 +1132,9 @@ class Run:
             verdict = f"{v['verdict']}, overridden by a human" if overridden else v["verdict"]
             lines.append(f"- {name} review: **{verdict}**. {v['summary']}")
             lines += [f"  - {f['severity']}: {f['title']} ({f.get('file', '')})" for f in minor]
+        if "security" not in triage["required"] and "security" not in self.reviews_at(head):
+            lines.append("- security review: skipped, no security signals in the diff (no security paths changed, "
+                         "no added lines match subprocess, file or network I/O, hook or input-parsing signals)")
         if "jvm" not in triage["required"]:
             lines.append("- jvm review: skipped, no performance signals in the diff")
         if triage["outside_plan"]:
@@ -1299,6 +1326,24 @@ def parse_numstat(out: str) -> list[tuple[int | None, int | None, str]]:
         added, removed, path = parts
         rows.append((None if added == "-" else int(added), None if removed == "-" else int(removed), path))
     return rows
+
+
+def added_lines(diff: str) -> str:
+    """Added lines of a `git diff -U0`, without their leading `+`, joined by newlines.
+
+    Only `+` lines inside a hunk count: `diff --git` ends a hunk and `@@` starts one, so a
+    `+++ b/path` header is never content, while an added line whose text starts with `++` is.
+    Lines split on "\n" only: a CR, form feed or Unicode line break inside a line stays part of it.
+    """
+    out, in_hunk = [], False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git"):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            out.append(line[1:])
+    return "\n".join(out)
 
 
 def paths_overlap(a: list[str], b: list[str]) -> bool:
